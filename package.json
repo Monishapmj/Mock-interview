@@ -1,0 +1,21 @@
+{
+  "name": "ai-mock-interview",
+  "version": "1.0.0",
+  "description": "AI Mock Interview Platform",
+  "private": true,
+  "workspaces": [
+    "client",
+    "server"
+  ],
+  "scripts": {
+    "test": "npm test --workspaces --if-present",
+    "client": "npm run dev --workspace=client",
+    "server": "npm run dev --workspace=server",
+    "install-all": "npm install && npm install --workspaces",
+    "cypress:open": "cypress open",
+    "cypress:run": "cypress run"
+  },
+  "devDependencies": {
+    "cypress": "^15.14.1"
+  }
+}

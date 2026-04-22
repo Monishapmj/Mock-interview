@@ -2,18 +2,39 @@ const pdf = require('pdf-parse');
 const OpenAI = require('openai');
 
 const _rawOpenAIKey = process.env.OPENAI_API_KEY;
+const _googleApiKey = process.env.GOOGLE_API_KEY || (_rawOpenAIKey && _rawOpenAIKey.startsWith('AIza') ? _rawOpenAIKey : null);
+
 let openai = null;
-if (_rawOpenAIKey) {
+let geminiKey = null;
+
+if (_googleApiKey) {
+    geminiKey = _googleApiKey;
+    console.log("Resume Service: Gemini key detected.");
+} else if (_rawOpenAIKey) {
     const looksLikeOpenAI = /^sk-|^oai-/.test(_rawOpenAIKey);
-    const looksLikeGoogle = _rawOpenAIKey.startsWith('AIza');
     if (looksLikeOpenAI) {
         openai = new OpenAI({ apiKey: _rawOpenAIKey });
         console.log("Resume Service: OpenAI key detected.");
-    } else {
-        console.warn("Resume Service: OPENAI_API_KEY provided but doesn't look like an OpenAI key. Please set OPENAI_API_KEY to a valid key (starts with 'sk-' or 'oai-').");
     }
 } 
 
+async function geminiExtract(text) {
+    const axios = require('axios');
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${geminiKey}`;
+    const prompt = `You are a resume parsing assistant. Extract a JSON object with keys: skills (array of short technical strings), projects (array of objects {name, description, technologies}), education (string). Resume Text:\n${text.slice(0, 4000)}. Return STRICT JSON only.`;
+    
+    try {
+        const res = await axios.post(url, {
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0, response_mime_type: "application/json" }
+        });
+        const content = res.data.candidates[0].content.parts[0].text;
+        return JSON.parse(content);
+    } catch (err) {
+        console.error('Gemini Resume Parse failed:', err.message);
+        return null;
+    }
+}
 async function parseResumeBuffer(buffer) {
     // Extract text from PDF (pdf-parse)
     try {
@@ -29,41 +50,37 @@ async function parseResumeBuffer(buffer) {
 }
 
 async function extractStructuredData(text) {
-    // Prefer OpenAI-based parsing for structured JSON output
+    let result = null;
+
+    // 1. Try OpenAI
     if (openai) {
         try {
-            const userPrompt = `
-You are a resume parsing assistant. Extract a JSON object with the following keys: skills (array of short strings), projects (array of objects {name, description, technologies}), education (string), experience (string). Only return JSON. If a section is missing, return an empty array or empty string.
-
-Resume Text:\n${text.slice(0, 3000)}
-`;
-
+            const userPrompt = `You are a resume parsing assistant. Extract a JSON object with: skills (array), projects (array), education (string). Resume Text:\n${text.slice(0, 3000)}`;
             const completion = await openai.chat.completions.create({
                 model: 'gpt-3.5-turbo',
-                messages: [
-                    { role: 'system', content: 'You extract structured JSON from resume text' },
-                    { role: 'user', content: userPrompt }
-                ],
-                response_format: { type: 'json_object' },
-                temperature: 0
+                messages: [{ role: 'system', content: 'You extract JSON data' }, { role: 'user', content: userPrompt }],
+                response_format: { type: 'json_object' }
             });
-
-            const content = completion.choices[0].message.content;
-            // The OpenAI 'json_object' format should already be a JSON string; robust parse below
-            const parsed = typeof content === 'object' ? content : JSON.parse(content);
-            // Normalize
-            parsed.skills = parsed.skills || [];
-            parsed.projects = parsed.projects || [];
-            parsed.education = parsed.education || '';
-            parsed.experience = parsed.experience || '';
-            return parsed;
+            result = JSON.parse(completion.choices[0].message.content);
         } catch (err) {
-            console.warn('OpenAI parse failed, falling back to heuristics:', err.message);
+            console.warn('OpenAI parse failed:', err.message);
         }
     }
 
-    // Heuristic fallback
-    return heuristicExtraction(text);
+    // 2. Try Gemini (if AI key exists and OpenAI failed/missing)
+    if (!result && geminiKey) {
+        result = await geminiExtract(text);
+    }
+
+    // 3. Fallback to heuristics + result normalization
+    const final = result || heuristicExtraction(text);
+    final.skills = final.skills || [];
+    final.projects = final.projects || [];
+    final.education = final.education || '';
+    final.experience = final.experience || '';
+
+    console.log(`[Resume Service] Extracted ${final.skills.length} skills and ${final.projects.length} projects.`);
+    return final;
 }
 
 function heuristicExtraction(text) {

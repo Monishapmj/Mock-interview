@@ -15,7 +15,7 @@ const interviewSchema = new mongoose.Schema({
     },
     difficulty: {
         type: String,
-        enum: ['Beginner', 'Intermediate', 'Advanced', 'Expert'],
+        enum: ['Beginner', 'Intermediate', 'Advanced', 'Expert', 'Mixed'],
         default: 'Intermediate'
     },
     focusArea: {

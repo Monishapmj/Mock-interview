@@ -18,6 +18,7 @@ import AIAvatar from '../components/ui/AIAvatar';
 import useSpeechToText from '../hooks/useSpeechToText';
 import { getInterview, submitAnswer } from '../services/api';
 import { INTERVIEWER_MODELS } from '../constants/avatars';
+import Modal from '../components/ui/Modal';
 
 const TechnicalHRInterview = () => {
     const { id } = useParams();
@@ -30,6 +31,7 @@ const TechnicalHRInterview = () => {
     const [interviewData, setInterviewData] = useState(null);
     const [totalDuration, setTotalDuration] = useState(30);
     const [isProcessing, setIsProcessing] = useState(false);
+    const [modal, setModal] = useState({ isOpen: false, title: '', message: '', type: 'alert', onConfirm: null });
 
     // Avatar State
     const [avatarQueue, setAvatarQueue] = useState([]);
@@ -226,31 +228,42 @@ const TechnicalHRInterview = () => {
         const fullTranscript = (transcript + ' ' + (interimTranscript || '')).trim();
 
         if (!fullTranscript) {
-            // If empty, warn the user
-            if (window.confirm("I didn't catch that. Do you want to submit an empty answer? \n\nClick Cancel to try speaking again.")) {
-                // User explicitly wants to send empty
-            } else {
-                // User wants to retry
-                if (!isListening) startListening();
-                return;
-            }
+            // If empty, warn the user via modern UI
+            setModal({
+                isOpen: true,
+                title: 'Empty Answer?',
+                message: "I couldn't hear your answer clearly. Would you like to submit an empty response or try speaking again?",
+                type: 'confirm',
+                confirmText: 'Submit Empty',
+                cancelText: 'Try Again',
+                onConfirm: () => {
+                    setModal(prev => ({ ...prev, isOpen: false }));
+                    processSubmission(""); // Call internal submission logic with empty string
+                }
+            });
+            return;
         }
 
+        processSubmission(fullTranscript);
+    };
+
+    const processSubmission = async (content) => {
         stopListening();
         setIsProcessing(true);
 
         try {
-            const { data } = await submitAnswer(id, fullTranscript);
+            const { data } = await submitAnswer(id, content);
             setInterviewData(data);
-
+            
             if (data.status === 'completed') {
                 if (streamRef.current) streamRef.current.getTracks().forEach(track => track.stop());
                 if (synth.current) synth.current.cancel();
                 navigate('/reports');
             } else {
+                // Next Q
+                const lastQ = data.questions[data.questions.length - 1];
+                
                 // Prepare Next State
-                const nextQ = data.questions[data.questions.length - 1];
-                // No more question count update needed
                 resetTranscript();
 
                 // Rotate Avatar
@@ -264,10 +277,10 @@ const TechnicalHRInterview = () => {
                 }
 
                 // Short delay to let UI switch avatar before speaking
-                setTimeout(() => speakQuestion(nextQ.question), 800);
+                setTimeout(() => speakQuestion(lastQ.question), 800);
             }
         } catch (error) {
-            console.error("Error submitting:", error);
+            console.error("Failed to submit answer:", error);
         } finally {
             setIsProcessing(false);
         }
@@ -301,6 +314,21 @@ const TechnicalHRInterview = () => {
                         </p>
                     </div>
                 </div>
+
+                {/* Focus Skills */}
+                {interviewData?.resume?.skills?.length > 0 && (
+                <div className="hidden lg:flex items-center gap-2 max-w-sm overflow-hidden">
+                    <span className="text-[10px] uppercase font-bold text-slate-500 whitespace-nowrap">Subject Focus:</span>
+                    <div className="flex gap-1.5 overflow-x-auto no-scrollbar py-1">
+                        {interviewData.resume.skills.slice(0, 6).map((skill, idx) => (
+                            <span key={idx} className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 border border-blue-500/20 text-[10px] whitespace-nowrap">
+                                {skill}
+                            </span>
+                        ))}
+                    </div>
+                </div>
+                )}
+
                 <div className="flex items-center gap-6">
                     <div className="px-3 py-1.5 rounded-full bg-slate-800 border border-white/5 flex items-center gap-2 text-xs font-mono text-slate-300">
                         <Clock size={12} className="text-primary-blue" />
@@ -375,6 +403,14 @@ const TechnicalHRInterview = () => {
                     />
                 </div>
             </div>
+
+            <Modal 
+                {...modal} 
+                onClose={() => {
+                    setModal(prev => ({ ...prev, isOpen: false }));
+                    if (!isListening && !isSpeaking) startListening();
+                }} 
+            />
 
             {/* Bottom Controls */}
             <div className="h-24 bg-slate-900 border-t border-white/5 flex items-center justify-center gap-6 z-20 pb-4">

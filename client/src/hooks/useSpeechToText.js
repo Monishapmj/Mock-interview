@@ -25,8 +25,13 @@ const useSpeechToText = () => {
                     }
                 }
 
-                if (final) {
-                    setTranscript((prev) => prev + ' ' + final);
+                if (final.trim()) {
+                    setTranscript((prev) => {
+                        // Avoid appending immediate duplicate blocks natively returned by some browsers
+                        const newText = final.trim();
+                        if (prev.endsWith(newText)) return prev;
+                        return prev ? prev + ' ' + newText : newText;
+                    });
                 }
                 setInterimTranscript(interim);
             };

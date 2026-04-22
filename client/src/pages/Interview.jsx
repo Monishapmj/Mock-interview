@@ -42,6 +42,9 @@ const Interview = () => {
 
     // Timer
     const [timer, setTimer] = useState(0);
+    const [questionTimer, setQuestionTimer] = useState(30); // 30 seconds per MCQ
+    const [isReviewing, setIsReviewing] = useState(false);
+    const [selectedOption, setSelectedOption] = useState(null);
 
     // Speech & Audio State
     const { isListening, transcript, interimTranscript, startListening, stopListening, resetTranscript } = useSpeechToText();
@@ -72,8 +75,8 @@ const Interview = () => {
                     setStep('interview');
                     // speak first MCQ question immediately
                     if (data.questions && data.questions.length > 0) {
-                        const firstQ = data.questions[data.questions.length - 1].question;
-                        setTimeout(() => speakQuestion(firstQ), 800);
+                        const firstQ = data.questions[data.questions.length - 1]?.question;
+                        if (firstQ) setTimeout(() => speakQuestion(firstQ), 800);
                     }
                 }
 
@@ -113,11 +116,22 @@ const Interview = () => {
     // Timer Tick
     useEffect(() => {
         let interval;
-        if (isListening) {
-            interval = setInterval(() => setTimer((prev) => prev + 1), 1000);
+        if (isListening || (interviewData?.focusArea === 'MCQ' && step === 'interview' && !isReviewing)) {
+            interval = setInterval(() => {
+                setTimer((prev) => prev + 1);
+                if (interviewData?.focusArea === 'MCQ') {
+                    setQuestionTimer((prev) => {
+                        if (prev <= 1) {
+                            handleMCQAnswer(null); // Timeout
+                            return 30;
+                        }
+                        return prev - 1;
+                    });
+                }
+            }, 1000);
         }
         return () => clearInterval(interval);
-    }, [isListening]);
+    }, [isListening, interviewData?.focusArea, step, isReviewing]);
 
     // --- TTS Utils ---
 
@@ -192,13 +206,15 @@ const Interview = () => {
         speakText("Great, I can hear you clearly. Let's begin the interview.", () => {
             setStep('interview');
             // Speak first question
-            if (interviewData && interviewData.questions) {
-                const lastQ = interviewData.questions[interviewData.questions.length - 1];
-                // Small delay for natural flow
-                setTimeout(() => {
-                    speakQuestion(lastQ.question);
-                }, 500);
-            }
+                if (interviewData && interviewData.questions && interviewData.questions.length > 0) {
+                    const lastQ = interviewData.questions[interviewData.questions.length - 1];
+                    // Small delay for natural flow
+                    if (lastQ?.question) {
+                        setTimeout(() => {
+                            speakQuestion(lastQ.question);
+                        }, 500);
+                    }
+                }
         });
     };
 
@@ -228,24 +244,29 @@ const Interview = () => {
 
     // MCQ answer handler (option selected)
     const handleMCQAnswer = async (option) => {
+        setSelectedOption(option);
+        setIsReviewing(true);
+        // We will only call submitAnswer when user clicks "Continue" 
+        // OR we can call it now but stay in review state.
+    };
+
+    const handleContinueMCQ = async () => {
         setIsProcessing(true);
         try {
-            const { data } = await submitAnswer(id, option);
+            const { data } = await submitAnswer(id, selectedOption || "TIMEOUT");
             setInterviewData(data);
+            setIsReviewing(false);
+            setSelectedOption(null);
+            setQuestionTimer(30);
+            
             if (data.status === 'completed') {
                 navigate('/reports');
             } else {
-                // rotate avatar if desired
-                let nextAvatar = currentAvatar;
-                if (avatarQueue.length > 0) {
-                    const currentIndex = avatarQueue.findIndex(a => a.id === currentAvatar?.id);
-                    const nextIndex = (currentIndex + 1) % avatarQueue.length;
-                    nextAvatar = avatarQueue[nextIndex];
-                    setCurrentAvatar(nextAvatar);
-                }
-                // optionally speak next question
+                // Prepare next question
                 const nextQ = data.questions[data.questions.length - 1];
-                setTimeout(() => speakQuestion(nextQ.question), 800);
+                if (nextQ?.question) {
+                    setTimeout(() => speakQuestion(nextQ.question), 500);
+                }
             }
         } catch (error) {
             console.error("Error submitting MCQ:", error);
@@ -307,7 +328,9 @@ const Interview = () => {
                 }
 
                 // Short delay to let UI switch avatar before speaking
-                setTimeout(() => speakQuestion(nextQ.question), 800);
+                if (nextQ?.question) {
+                    setTimeout(() => speakQuestion(nextQ.question), 800);
+                }
             }
         } catch (error) {
             console.error("Error submitting:", error);
@@ -344,6 +367,24 @@ const Interview = () => {
                         </p>
                     </div>
                 </div>
+
+                {/* Skills Display */}
+                {interviewData?.resume?.skills?.length > 0 && (
+                <div className="hidden lg:flex items-center gap-2 max-w-md overflow-hidden">
+                    <span className="text-[10px] uppercase font-bold text-text-secondary whitespace-nowrap">Focus:</span>
+                    <div className="flex gap-1.5 overflow-x-auto no-scrollbar py-1">
+                        {interviewData.resume.skills.slice(0, 5).map((skill, idx) => (
+                            <span key={idx} className="px-2 py-0.5 rounded bg-primary-blue/5 text-primary-blue border border-primary-blue/10 text-[10px] whitespace-nowrap">
+                                {skill}
+                            </span>
+                        ))}
+                        {interviewData.resume.skills.length > 5 && (
+                            <span className="text-[10px] text-text-secondary">+{interviewData.resume.skills.length - 5}</span>
+                        )}
+                    </div>
+                </div>
+                )}
+
                 <div className="flex items-center gap-6">
                     <div className="px-3 py-1.5 rounded-full bg-subtle-bg border border-glass-border flex items-center gap-2 text-xs font-mono text-text-secondary transition-colors duration-300">
                         <Clock size={12} className="text-primary-blue" />
@@ -356,8 +397,8 @@ const Interview = () => {
             {/* Split Screen Layout */}
             <div className="flex-1 flex p-4 gap-4 overflow-hidden relative z-10">
 
-                {/* Left: User Video (hidden for MCQ) */}
-                {interviewData && interviewData.focusArea !== 'MCQ' && (
+                {/* Left Area: User Video OR MCQ Quiz */}
+                {interviewData && interviewData.focusArea !== 'MCQ' ? (
                 <div className="flex-1 flex flex-col relative rounded-2xl overflow-hidden bg-card-bg border border-glass-border shadow-2xl transition-colors duration-300">
                     <div className="absolute top-4 left-4 z-10 bg-slate-900/80 backdrop-blur-sm px-3 py-1 rounded-full text-xs font-bold text-white border border-white/10">YOU</div>
 
@@ -370,7 +411,7 @@ const Interview = () => {
                         </div>
                     )}
 
-                    {/* Transcript Overlay - Always dark for readability over video */}
+                    {/* Transcript Overlay */}
                     <div className="absolute bottom-4 left-4 right-4 bg-slate-900/90 backdrop-blur-md p-4 rounded-xl border border-white/10 min-h-[80px] flex flex-col justify-end transition-all shadow-lg">
                         <div className="text-xs text-slate-400 mb-1 uppercase tracking-wider font-semibold">
                             {isListening ? "Listening..." : "Microphone Paused"}
@@ -388,7 +429,8 @@ const Interview = () => {
                             )}
                         </p>
                     </div>
-                    {/* Mic Check Status Overlay */}
+
+                    {/* Mic Check Overlay */}
                     {step === 'mic-check' && (
                         <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
                             <div className="bg-slate-900/90 backdrop-blur-lg p-6 rounded-2xl border border-white/10 text-center max-w-sm mx-4 shadow-2xl">
@@ -406,12 +448,95 @@ const Interview = () => {
                         </div>
                     )}
                 </div>
+                ) : interviewData && (
+                <div className="flex-[1.5] flex flex-col bg-card-bg border border-glass-border rounded-2xl relative shadow-2xl overflow-hidden animate-in fade-in slide-in-from-left-8 duration-500">
+                    <div className="absolute top-4 left-4 z-10 bg-emerald-500/80 backdrop-blur-sm px-3 py-1 rounded-full text-xs font-bold text-white border border-white/10">TECHNICAL QUIZ</div>
+                    
+                    <div className="flex-1 overflow-y-auto p-8 custom-scrollbar">
+                        <div className="mt-8 mb-8">
+                             {!isReviewing ? (
+                                <div className="space-y-8">
+                                    <div className="flex items-center gap-3 bg-red-500/10 w-fit px-4 py-2 rounded-full border border-red-500/20">
+                                        <Clock size={18} className="text-red-500" />
+                                        <span className="text-red-500 font-bold tabular-nums">Question Timer: {questionTimer}s</span>
+                                    </div>
+                                    <h2 className="text-2xl md:text-3xl font-bold text-text-primary leading-tight">
+                                        {interviewData.questions && interviewData.questions.length > 0 
+                                         ? interviewData.questions[interviewData.questions.length - 1]?.question 
+                                         : "Loading question..."}
+                                    </h2>
+                                    <div className="grid grid-cols-1 gap-4">
+                                        {interviewData.questions && interviewData.questions.length > 0 && 
+                                         (interviewData.questions[interviewData.questions.length - 1]?.options || []).map(opt => (
+                                            <button
+                                                key={opt}
+                                                className="group relative p-5 rounded-xl border border-glass-border bg-subtle-bg hover:bg-primary-blue/10 hover:border-primary-blue/50 transition-all text-left overflow-hidden active:scale-[0.98]"
+                                                onClick={() => handleMCQAnswer(opt)}
+                                                disabled={isProcessing}
+                                            >
+                                                <div className="relative z-10 flex items-center gap-4">
+                                                    <div className="w-10 h-10 rounded-lg bg-card-bg flex items-center justify-center font-bold text-primary-blue border border-glass-border group-hover:bg-primary-blue group-hover:text-white transition-colors text-lg">
+                                                        {opt.charAt(0)}
+                                                    </div>
+                                                    <span className="text-lg font-medium text-text-secondary group-hover:text-text-primary transition-colors">{opt.slice(3)}</span>
+                                                </div>
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            ) : (
+                                <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
+                                    <div className={`p-6 rounded-2xl border ${
+                                        selectedOption === interviewData.questions[interviewData.questions.length - 1]?.correctOption
+                                        ? 'bg-emerald-500/10 border-emerald-500/50'
+                                        : 'bg-red-500/10 border-red-500/50'
+                                    }`}>
+                                        <div className="flex items-center gap-4 mb-4">
+                                            <div className={`p-2 rounded-full ${
+                                                selectedOption === interviewData.questions[interviewData.questions.length - 1]?.correctOption
+                                                ? 'bg-emerald-500 text-white'
+                                                : 'bg-red-500 text-white'
+                                            }`}>
+                                                {selectedOption === interviewData.questions[interviewData.questions.length - 1]?.correctOption 
+                                                 ? <CheckCircle2 size={24} /> 
+                                                 : <PhoneOff size={24} className="rotate-45" />}
+                                            </div>
+                                            <div>
+                                                <h4 className="text-xl font-bold">
+                                                    {selectedOption === interviewData.questions[interviewData.questions.length - 1]?.correctOption 
+                                                     ? "Correct!" 
+                                                     : selectedOption === null ? "Time Out!" : "Incorrect Answer"}
+                                                </h4>
+                                                <p className="text-sm opacity-80">
+                                                    Correct: {interviewData.questions[interviewData.questions.length - 1]?.correctOption}
+                                                </p>
+                                            </div>
+                                        </div>
+                                        <div className="bg-white/5 p-5 rounded-xl mb-8">
+                                            <h5 className="text-xs font-bold mb-3 uppercase tracking-widest text-text-secondary">Technical Explanation</h5>
+                                            <p className="text-lg leading-relaxed text-text-primary">
+                                                {interviewData.questions[interviewData.questions.length - 1]?.explanation}
+                                            </p>
+                                        </div>
+                                        <Button 
+                                            variant="primary" 
+                                            onClick={handleContinueMCQ} 
+                                            className="w-full py-4 text-xl font-bold rounded-xl shadow-xl shadow-primary-blue/20"
+                                            disabled={isProcessing}
+                                        >
+                                            {isProcessing ? "Generating Next..." : "Next Question"}
+                                        </Button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
                 )}
 
-                {/* Right: AI Avatar */}
-                <div className="flex-1 flex flex-col relative rounded-2xl overflow-hidden bg-card-bg border border-glass-border shadow-2xl transition-colors duration-300">
+                {/* Right Area: AI Avatar */}
+                <div className={`flex-1 flex flex-col relative rounded-2xl overflow-hidden bg-card-bg border border-glass-border shadow-2xl transition-colors duration-300 ${interviewData?.focusArea === 'MCQ' ? 'hidden md:flex' : ''}`}>
                     <div className="absolute top-4 left-4 z-10 bg-slate-900/80 backdrop-blur-sm px-3 py-1 rounded-full text-xs font-bold text-blue-400 border border-white/10">AI INTERVIEWER</div>
-                    {/* Pass Dynamic Avatar */}
                     <AIAvatar
                         isSpeaking={isSpeaking}
                         isListening={isListening}
@@ -421,33 +546,14 @@ const Interview = () => {
                 </div>
             </div>
 
-            {/* Bottom Controls */}
-            <div className="h-24 bg-card-bg border-t border-glass-border flex items-center justify-center gap-6 z-20 pb-4 transition-colors duration-300">
-                {interviewData?.focusArea === 'MCQ' ? (
-                    <div className="w-full max-w-xl flex flex-col items-center gap-3">
-                        <div className="text-center text-lg font-medium">
-                            {interviewData.questions[interviewData.questions.length - 1]?.question}
-                        </div>
-                        <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-4">
-                            {(interviewData.questions[interviewData.questions.length - 1]?.options || []).map(opt => (
-                                <Button
-                                    key={opt}
-                                    variant="ghost"
-                                    className="py-3 px-4 text-sm"
-                                    onClick={() => handleMCQAnswer(opt)}
-                                    disabled={isProcessing}
-                                >
-                                    {opt}
-                                </Button>
-                            ))}
-                        </div>
-                    </div>
-                ) : (
+            {/* Bottom Controls Bar (Hidden in MCQ mode as controls are built-in) */}
+            <div className={`h-24 bg-card-bg border-t border-glass-border flex items-center justify-center gap-6 z-20 pb-4 transition-all duration-300 ${interviewData?.focusArea === 'MCQ' ? 'translate-y-full opacity-0 pointer-events-none' : 'translate-y-0 opacity-100'}`}>
+                {interviewData && (
                     <>
                         <div className="flex items-center gap-4 bg-subtle-bg p-2 rounded-2xl border border-glass-border">
                             <Button
                                 variant="ghost"
-                                className={`rounded-xl w-14 h-14 p-0 flex items-center justify-center transition-all ${isListening ? 'bg-red-500 text-white shadow-[0_0_15px_rgba(239,68,68,0.5)]' : 'hover:bg-black/5 dark:hover:bg-white/5 text-text-primary'}`}
+                                className={`rounded-xl w-14 h-14 p-0 flex items-center justify-center transition-all ${isListening ? 'bg-red-500 text-white' : 'text-text-primary'}`}
                                 onClick={toggleMic}
                                 disabled={isProcessing || isSpeaking}
                             >
@@ -456,7 +562,7 @@ const Interview = () => {
 
                             <Button
                                 variant="ghost"
-                                className={`rounded-xl w-14 h-14 p-0 flex items-center justify-center transition-all ${!isCameraOn ? 'bg-red-500/10 text-red-400' : 'hover:bg-black/5 dark:hover:bg-white/5 text-text-primary'}`}
+                                className={`rounded-xl w-14 h-14 p-0 flex items-center justify-center transition-all ${!isCameraOn ? 'bg-red-500/10 text-red-500' : 'text-text-primary'}`}
                                 onClick={toggleCamera}
                             >
                                 {isCameraOn ? <VideoIcon size={24} /> : <VideoOff size={24} />}
@@ -465,25 +571,23 @@ const Interview = () => {
 
                         <Button
                             variant="primary"
-                            className="h-14 px-8 rounded-xl font-semibold text-lg hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50 shadow-lg shadow-primary-blue/20"
+                            className="h-14 px-8 rounded-xl font-semibold text-lg shadow-lg shadow-primary-blue/20"
                             onClick={handleNextQuestion}
-                            // Enable always unless processing
                             disabled={isProcessing}
                         >
-                            {isProcessing ? "Processing..." : (
+                            {isProcessing ? "..." : (
                                 <span className="flex items-center gap-2">
                                     {step === 'mic-check' ? "Verify Audio" : "Submit Answer"}
-                                    {step === 'mic-check' ? <CheckCircle2 size={20} /> : <ChevronRight size={20} />}
+                                    <ChevronRight size={20} />
                                 </span>
                             )}
                         </Button>
 
                         <Button
                             variant="danger"
-                            className="h-14 px-6 rounded-xl font-semibold text-sm hover:brightness-110 ml-4 shadow-lg shadow-red-500/20"
+                            className="h-14 px-6 rounded-xl font-semibold opacity-80 hover:opacity-100 transition-opacity ml-4"
                             onClick={() => {
                                 if (streamRef.current) streamRef.current.getTracks().forEach(track => track.stop());
-                                if (synth.current) synth.current.cancel();
                                 stopListening();
                                 navigate('/dashboard');
                             }}

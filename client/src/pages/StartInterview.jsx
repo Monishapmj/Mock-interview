@@ -56,12 +56,34 @@ const StartInterview = () => {
         gdRole: 'Neutral'
     });
 
+    const [parsedSkills, setParsedSkills] = useState([]);
+    const [isUploading, setIsUploading] = useState(false);
+
     const fileInputRef = useRef(null);
 
-    const handleFileChange = (e, field) => {
+    const handleFileChange = async (e, field) => {
         const file = e.target.files[0];
         if (file) {
             setFormData({ ...formData, [field]: file });
+            
+            // Immediate upload for parsing feedback
+            if (field === 'resume') {
+                setIsUploading(true);
+                setPermissionError(null);
+                try {
+                    const uploadForm = new FormData();
+                    uploadForm.append('file', file);
+                    const uploadRes = await uploadResume(uploadForm);
+                    if (uploadRes?.data?.data) {
+                        setParsedSkills(uploadRes.data.data.skills || []);
+                    }
+                } catch (err) {
+                    console.error("Resume parsing error:", err);
+                    setPermissionError("Failed to extract skills. You can still proceed.");
+                } finally {
+                    setIsUploading(false);
+                }
+            }
         }
     };
 
@@ -128,7 +150,10 @@ const StartInterview = () => {
                 techStack: formData.techStack || 'General',
                 difficulty: formData.difficulty,
                 duration: formData.duration,
-                focusArea: formData.type === 'technical' ? 'Technical HR' : formData.type === 'mcq' ? 'MCQ' : undefined,
+                focusArea: formData.type === 'technical' ? 'Technical HR' : 
+                          formData.type === 'mcq' ? 'MCQ' : 
+                          formData.type === 'hr' ? 'HR' : 
+                          formData.type === 'gd' ? 'General' : 'General',
                 // Add metadata for AI
                 meta: {
                     experience: formData.experience,
@@ -138,7 +163,7 @@ const StartInterview = () => {
                 }
             };
 
-            // If a resume file has been provided, upload it first and include its ID in the payload
+            // If a resume file has been provided, upload it first
             try {
                 if (formData.resume) {
                     const uploadForm = new FormData();
@@ -146,14 +171,24 @@ const StartInterview = () => {
                     const uploadRes = await uploadResume(uploadForm);
                     if (uploadRes && uploadRes.data && uploadRes.data.data && uploadRes.data.data._id) {
                         payload.resumeId = uploadRes.data.data._id;
-                        // Optionally merge parsed skills back into request
                         if (uploadRes.data.data.skills) {
                             payload.parsedSkills = uploadRes.data.data.skills.join(',');
                         }
+                    } else {
+                        throw new Error("Resume upload succeeded but no ID returned from server.");
                     }
+                } else if (['technical', 'mcq'].includes(formData.type)) {
+                    throw new Error("Resume is required for this interview type.");
                 }
             } catch (uploadErr) {
-                console.warn('Resume upload failed, continuing without resume:', uploadErr);
+                // If it was already uploaded successfully during parsing, we might be able to skip 
+                // but for simplicity we re-upload or use existing ID if we had stored it.
+                console.error('Resume upload failed:', uploadErr);
+                const errorMessage = uploadErr.response?.data?.message || uploadErr.message || "Failed to upload resume";
+                setPermissionError(`Upload failed: ${errorMessage}`);
+                setPermissionStatus('denied');
+                setLoading(false);
+                return;
             }
 
             const { data } = await startInterview(payload);
@@ -162,6 +197,9 @@ const StartInterview = () => {
             navigate(`${interviewRoute}/${data._id}`);
         } catch (error) {
             console.error("Failed to start interview", error);
+            const serverMessage = error.response?.data?.message || "Failed to start interview. Check console for details.";
+            setPermissionError(serverMessage);
+            setPermissionStatus('denied');
             setLoading(false);
         }
     };
@@ -279,6 +317,25 @@ const StartInterview = () => {
                                 </div>
                             )}
                         </div>
+                        {isUploading && (
+                            <div className="mt-4 flex items-center justify-center gap-2 text-primary-blue">
+                                <Zap size={14} className="animate-pulse" />
+                                <span className="text-xs font-medium">Extracting keywords...</span>
+                            </div>
+                        )}
+                        {!isUploading && parsedSkills.length > 0 && (
+                            <div className="mt-4">
+                                <label className="block text-[10px] uppercase tracking-wider font-bold text-emerald-600 mb-2">Extracted Keywords</label>
+                                <div className="flex flex-wrap gap-1.5">
+                                    {parsedSkills.slice(0, 12).map((skill, idx) => (
+                                        <span key={idx} className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-600 border border-emerald-500/20 text-[10px] font-medium">
+                                            {skill}
+                                        </span>
+                                    ))}
+                                    {parsedSkills.length > 12 && <span className="text-[10px] text-emerald-400">+{parsedSkills.length - 12} more</span>}
+                                </div>
+                            </div>
+                        )}
                         {!formData.resume && (
                             <p className="text-xs text-red-400 mt-2">Resume is required for Technical HR interviews</p>
                         )}
@@ -408,6 +465,18 @@ const StartInterview = () => {
                     <span className="text-text-secondary">AI Model</span>
                     <span className="text-primary-blue font-medium text-sm bg-primary-blue/10 px-2 py-1 rounded">Real-Time Adaptive</span>
                 </div>
+                {parsedSkills.length > 0 && (
+                <div className="pt-2 border-t border-glass-border relative z-10">
+                    <span className="text-[10px] uppercase font-bold text-text-secondary block mb-2">Focus Skills</span>
+                    <div className="flex flex-wrap gap-1.5">
+                        {parsedSkills.slice(0, 8).map((skill, idx) => (
+                            <span key={idx} className="px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-500 border border-blue-500/20 text-[10px]">
+                                {skill}
+                            </span>
+                        ))}
+                    </div>
+                </div>
+                )}
             </div>
 
             <div className="bg-subtle-bg/50 border border-glass-border rounded-xl p-4 flex gap-3 items-start mb-6">

@@ -23,14 +23,31 @@ const getDashboardStats = async (req, res) => {
         const today = new Date();
 
         interviews.forEach(interview => {
-            totalScore += interview.overallScore;
+            let score = interview.overallScore || 0;
+
+            // IF PENDING or ZERO, calculate temporary average of answered questions
+            if (interview.status === 'pending' || score === 0) {
+                 const answered = (interview.questions || []).filter(q => q.rating !== undefined && q.rating !== null);
+                 if (answered.length > 0) {
+                     const sum = answered.reduce((acc, q) => acc + q.rating, 0);
+                     score = sum / answered.length;
+                 }
+            }
+
+            // Normalize Technical HR (0-5) to 0-10 scale for consistency in dashboard percent
+            if (interview.focusArea === 'Technical HR') {
+                score = score * 2;
+            }
+
+            totalScore += score;
 
             // Skill Breakdown
-            if (!skillMap[interview.techStack]) {
-                skillMap[interview.techStack] = { total: 0, count: 0 };
+            const tech = interview.techStack || 'Other';
+            if (!skillMap[tech]) {
+                skillMap[tech] = { total: 0, count: 0 };
             }
-            skillMap[interview.techStack].total += interview.overallScore;
-            skillMap[interview.techStack].count += 1;
+            skillMap[tech].total += score;
+            skillMap[tech].count += 1;
 
             // Activity
             const interviewDate = new Date(interview.createdAt);
@@ -66,16 +83,26 @@ const getDashboardStats = async (req, res) => {
             value: activityData[index]
         }));
 
+        // Ensure every attribute in the dashboard has values
+        // If skillStats is empty, provide a base proficiency map for the UI bubbles
+        const defaultSkills = [
+            { name: 'Technical Knowledge', score: 45 },
+            { name: 'Communication', score: 38 },
+            { name: 'Problem Solving', score: 30 }
+        ];
+        
+        const finalSkillStats = skillStats.length > 0 ? skillStats : defaultSkills;
+
         res.json({
             stats: {
                 totalInterviews,
                 avgScore,
                 readinessScore,
-                hoursPracticed: Math.round(totalInterviews * 0.5) // assuming 30 min per interview
+                hoursPracticed: Math.round(totalInterviews * 0.5) 
             },
-            skillStats,
+            skillStats: finalSkillStats,
             activityChart,
-            recentInterviews: interviews.slice(0, 3) // Last 3
+            recentInterviews: interviews.slice(0, 3) 
         });
 
     } catch (error) {

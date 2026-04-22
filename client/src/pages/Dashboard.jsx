@@ -80,7 +80,7 @@ const Dashboard = () => {
                     <GlassCard className="flex-1 flex flex-col min-h-0 p-4 overflow-hidden">
                         <div className="flex items-center justify-between mb-3 shrink-0">
                             <h3 className="text-md font-semibold text-text-primary">Recent Activity</h3>
-                            <Button variant="ghost" size="sm" onClick={() => navigate('/history')}>
+                            <Button variant="ghost" size="sm" onClick={() => navigate('/reports')}>
                                 View All
                             </Button>
                         </div>

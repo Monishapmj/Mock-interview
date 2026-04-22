@@ -4,7 +4,10 @@ dotenv.config();
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
+const passport = require('passport');
+const session = require('express-session');
 const connectDB = require('./config/db');
+const configurePassport = require('./config/passport');
 const authRoutes = require('./routes/authRoutes');
 const interviewRoutes = require('./routes/interviewRoutes');
 const resumeRoutes = require('./routes/resumeRoutes');
@@ -15,8 +18,23 @@ const PORT = process.env.PORT || 5000;
 connectDB();
 
 // Middleware
-app.use(cors());
+app.use(cors({
+    origin: process.env.CLIENT_URL || 'http://localhost:5173',
+    credentials: true
+}));
 app.use(express.json());
+
+// Session and Passport Middleware
+app.use(
+    session({
+        secret: process.env.SESSION_SECRET || 'secret',
+        resave: false,
+        saveUninitialized: false,
+    })
+);
+app.use(passport.initialize());
+app.use(passport.session());
+configurePassport(passport);
 
 app.get('/api/test', (req, res) => res.json({ message: 'API is reachable' }));
 
@@ -25,6 +43,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/interview', interviewRoutes);
 app.use('/api/resume', resumeRoutes);
 app.use('/api/analytics', require('./routes/analyticsRoutes'));
+app.use('/api/gd', require('./routes/gdRoutes'));
 
 // 404 Handler for undefined routes
 app.use((req, res, next) => {

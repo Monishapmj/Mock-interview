@@ -1,5 +1,9 @@
 const Interview = require('../models/Interview');
-const { generateQuestion, generateMCQQuestion, evaluateAnswer, generateFinalReport, generateTechnicalHRQuestion, evaluateTechnicalHRAnswer, generateTechnicalHRFinalReport } = require('../services/aiService');
+const { 
+    generateQuestion, generateMCQQuestion, evaluateAnswer, generateFinalReport, 
+    generateTechnicalHRQuestion, evaluateTechnicalHRAnswer, generateTechnicalHRFinalReport,
+    generateHRQuestion, evaluateHRAnswer, generateHRFinalReport
+} = require('../services/aiService');
 const sendEmail = require('../utils/sendEmail');
 const generatePdfBuffer = require('../utils/generatePdf');
 
@@ -7,93 +11,115 @@ const generatePdfBuffer = require('../utils/generatePdf');
 // @route   POST /api/interview/start
 // @access  Private
 const startInterview = async (req, res) => {
-    const { jobRole, techStack, difficulty, focusArea, duration, resumeId } = req.body;
+    try {
+        const { jobRole, techStack, difficulty, focusArea, duration, resumeId } = req.body;
 
-    // Validate resume for Technical HR and MCQ interviews
-    if ((focusArea === 'Technical HR' || focusArea === 'MCQ') && !resumeId) {
-        return res.status(400).json({ message: 'Resume is required for this interview type' });
-    }
-
-    // Parse duration from string like "15 min" to number
-    console.log('Received duration:', duration, typeof duration);
-    let durationMinutes = 30; // default
-    if (duration && typeof duration === 'string') {
-        const match = duration.match(/(\d+)/);
-        if (match) durationMinutes = parseInt(match[1], 10);
-    } else if (typeof duration === 'number') {
-        durationMinutes = duration;
-    }
-    console.log('Parsed durationMinutes:', durationMinutes);
-
-    // If a resume was uploaded, fetch its text to provide context to the AI
-    let resumeText = '';
-    if (resumeId) {
-        const Resume = require('../models/Resume');
-        try {
-            const resumeDoc = await Resume.findById(resumeId);
-            if (resumeDoc) resumeText = resumeDoc.text || '';
-        } catch (err) {
-            console.warn('Failed to fetch resume for seeding:', err.message);
+        // Validate resume for Technical HR and MCQ interviews
+        if ((focusArea === 'Technical HR' || focusArea === 'MCQ') && !resumeId) {
+            return res.status(400).json({ message: 'Resume is required for this interview type' });
         }
+
+        // Parse duration from string like "15 min" to number
+        let durationMinutes = 30; // default
+        if (duration && typeof duration === 'string') {
+            const match = duration.match(/(\d+)/);
+            if (match) durationMinutes = parseInt(match[1], 10);
+        } else if (typeof duration === 'number') {
+            durationMinutes = duration;
+        }
+
+        // If a resume was uploaded, fetch structured data for better AI context
+        let resumeContext = { text: '', skills: [], projects: [] };
+        if (resumeId) {
+            const Resume = require('../models/Resume');
+            try {
+                const resumeDoc = await Resume.findById(resumeId);
+                if (resumeDoc) {
+                    resumeContext.text = resumeDoc.text || '';
+                    resumeContext.skills = resumeDoc.skills || [];
+                    resumeContext.projects = resumeDoc.projects?.map(p => `${p.name}: ${p.description} (Techs: ${p.techs?.join(', ') || 'N/A'})`) || [];
+                }
+            } catch (err) {
+                console.warn('Failed to fetch resume for seeding:', err.message);
+            }
+        }
+
+        // Generate first question
+        let qData;
+        if (focusArea === 'Technical HR') {
+            qData = await generateTechnicalHRQuestion({
+                resumeText: resumeContext.text,
+                skills: resumeContext.skills,
+                projects: resumeContext.projects,
+                history: [],
+                lastAnswerQuality: "unknown",
+                jobRole,
+                techStack
+            });
+        } else if (focusArea === 'HR') {
+            qData = await generateHRQuestion({
+                history: [] // This will trigger the first onboarding question
+            });
+        } else if (focusArea === 'MCQ') {
+            qData = await generateMCQQuestion({
+                jobRole,
+                techStack,
+                difficulty,
+                interviewType: 'MCQ',
+                resumeText: resumeContext.text,
+                skills: resumeContext.skills,
+                projects: resumeContext.projects,
+                history: []
+            });
+        } else {
+            qData = await generateQuestion({
+                jobRole,
+                techStack,
+                difficulty,
+                interviewType: focusArea === 'HR' ? 'HR' : 'Technical',
+                resumeText: resumeContext.text,
+                skills: resumeContext.skills,
+                projects: resumeContext.projects
+            });
+        }
+
+        if (!qData || !qData.question) {
+            throw new Error("Failed to generate initial interview question. Please try again.");
+        }
+
+        const firstQ = {
+            question: qData.question,
+            idealAnswer: qData.idealAnswer || "Technical keywords and explanation."
+        };
+        if (qData.options) firstQ.options = qData.options;
+        if (qData.correctOption) firstQ.correctOption = qData.correctOption;
+
+        const interview = await Interview.create({
+            user: req.user._id,
+            jobRole: jobRole || "General",
+            techStack: techStack || "General",
+            difficulty: difficulty || "Intermediate",
+            focusArea: focusArea || "General",
+            durationMinutes,
+            resume: resumeId || undefined,
+            questions: [firstQ],
+            status: 'pending',
+        });
+
+        res.status(201).json(interview);
+    } catch (err) {
+        console.error('Start Interview Error:', err);
+        res.status(err.name === 'ValidationError' ? 400 : 500).json({ 
+            message: err.message || 'Server error occurred while starting the interview' 
+        });
     }
-
-    // Generate first question
-    let qData;
-    if (focusArea === 'Technical HR') {
-        qData = await generateTechnicalHRQuestion({
-            resumeText,
-            history: [],
-            lastAnswerQuality: "unknown",
-            jobRole,
-            techStack
-        });
-    } else if (focusArea === 'MCQ') {
-        qData = await generateMCQQuestion({
-            jobRole,
-            techStack,
-            difficulty,
-            interviewType: 'MCQ',
-            resumeText,
-            history: []
-        });
-    } else {
-        qData = await generateQuestion({
-            jobRole,
-            techStack,
-            difficulty,
-            interviewType: focusArea === 'HR' ? 'HR' : 'Technical',
-            resumeText
-        });
-    }
-
-    const firstQ = {
-        question: qData.question,
-        idealAnswer: qData.idealAnswer
-    };
-    if (qData.options) firstQ.options = qData.options;
-    if (qData.correctOption) firstQ.correctOption = qData.correctOption;
-
-    const interview = await Interview.create({
-        user: req.user._id,
-        jobRole,
-        techStack,
-        difficulty,
-        focusArea,
-        durationMinutes,
-        resume: resumeId || undefined,
-        // seed first question
-        questions: [firstQ],
-        status: 'pending',
-    });
-
-    res.status(201).json(interview);
 };
 
 // @desc    Get mock interview details
 // @route   GET /api/interview/:id
 // @access  Private
 const getInterview = async (req, res) => {
-    const interview = await Interview.findById(req.params.id);
+    const interview = await Interview.findById(req.params.id).populate('resume');
 
     if (interview && interview.user.toString() === req.user._id.toString()) {
         res.json(interview);
@@ -128,6 +154,12 @@ const submitAnswer = async (req, res) => {
             rating: isCorrect ? 10 : 0,
             feedback: isCorrect ? 'Correct answer' : `Wrong answer, correct option: ${correct}`
         };
+    } else if (interview.focusArea === 'HR') {
+        evaluation = await evaluateHRAnswer(
+            currentQData.question,
+            userAnswer,
+            currentQData.idealAnswer
+        );
     } else {
         // Evaluate Answer using NLP Engine (passes User Answer + Ideal Answer)
         evaluation = await evaluateAnswer(
@@ -150,17 +182,25 @@ const submitAnswer = async (req, res) => {
     const start = new Date(interview.startTime || interview.createdAt);
     const elapsedMinutes = (now - start) / 1000 / 60;
 
-    // Check if time is up (allow lenient finish)
-    if (elapsedMinutes < (interview.durationMinutes || 30)) {
+    // We prioritize durationMinutes now. Safety limit of 40 questions to avoid infinite loops.
+    const isLimitReached = interview.questions.length >= 40;
+
+    if (elapsedMinutes < (interview.durationMinutes || 30) && !isLimitReached) {
         let nextQData;
         if (interview.focusArea === 'Technical HR') {
-            // Get resume text for Technical HR
+            // Get resume structured data for Technical HR
             let resumeText = '';
+            let skills = [];
+            let projects = [];
             if (interview.resume) {
                 const Resume = require('../models/Resume');
                 try {
                     const resumeDoc = await Resume.findById(interview.resume);
-                    if (resumeDoc) resumeText = resumeDoc.text || '';
+                    if (resumeDoc) {
+                        resumeText = resumeDoc.text || '';
+                        skills = resumeDoc.skills || [];
+                        projects = (resumeDoc.projects || []).map(p => `${p.name}: ${p.description} (Techs: ${p.techs?.join(', ') || 'N/A'})`).filter(Boolean);
+                    }
                 } catch (err) {
                     console.warn('Failed to fetch resume for next question:', err.message);
                 }
@@ -169,50 +209,99 @@ const submitAnswer = async (req, res) => {
             // Determine last answer quality for depth questions
             const lastRating = evaluation.rating;
             let lastAnswerQuality = "poor";
-            if (lastRating >= 4) lastAnswerQuality = "strong";
-            else if (lastRating >= 3) lastAnswerQuality = "good";
-            else if (lastRating >= 2) lastAnswerQuality = "basic";
+            if (lastRating >= 7) lastAnswerQuality = "strong";
+            else if (lastRating >= 5) lastAnswerQuality = "good";
+            else if (lastRating >= 3) lastAnswerQuality = "basic";
 
             nextQData = await generateTechnicalHRQuestion({
                 resumeText,
-                history: interview.questions.map(q => q.question),
+                skills,
+                projects,
+                history: interview.questions || [],
                 lastAnswerQuality,
                 jobRole: interview.jobRole,
                 techStack: interview.techStack
             });
+        } else if (interview.focusArea === 'HR') {
+            nextQData = await generateHRQuestion({
+                history: interview.questions.map(q => q.question)
+            });
         } else if (interview.focusArea === 'MCQ') {
+            // Get resume context for MCQ
+            let resumeText = '';
+            let skills = [];
+            let projects = [];
+            if (interview.resume) {
+                const Resume = require('../models/Resume');
+                try {
+                    const rDoc = await Resume.findById(interview.resume);
+                    if (rDoc) {
+                        resumeText = rDoc.text || '';
+                        skills = rDoc.skills || [];
+                        projects = (rDoc.projects || []).map(p => p.name).filter(Boolean);
+                    }
+                } catch (err) { }
+            }
+
             nextQData = await generateMCQQuestion({
                 jobRole: interview.jobRole,
                 techStack: interview.techStack,
-                difficulty: interview.currentDifficulty,
-                history: interview.questions.map(q => q.question)
+                difficulty: interview.difficulty,
+                history: interview.questions,
+                resumeText,
+                skills,
+                projects
             });
         } else {
+            // Technical adaptive question
             const { getNextAdaptiveQuestion } = require('../services/aiService');
+            
+            // Get resume context
+            let resumeText = '';
+            let skills = [];
+            let projects = [];
+            if (interview.resume) {
+                const Resume = require('../models/Resume');
+                const rDoc = await Resume.findById(interview.resume);
+                if (rDoc) {
+                    resumeText = rDoc.text || '';
+                    skills = rDoc.skills || [];
+                    projects = (rDoc.projects || []).map(p => p.name).filter(Boolean);
+                }
+            }
+
             nextQData = await getNextAdaptiveQuestion({
                 jobRole: interview.jobRole,
                 techStack: interview.techStack,
-                currentDifficulty: interview.currentDifficulty,
+                currentDifficulty: interview.difficulty,
                 questionsAsked: interview.questions,
                 askedQuestionIds: interview.questions.map(q => q.questionId).filter(Boolean),
                 durationMinutes: interview.durationMinutes,
-                startTime: start
+                startTime: interview.createdAt,
+                resumeText,
+                skills,
+                projects
             });
 
-            // Update Difficulty Level
+            // Update Interview difficulty
             if (nextQData.newDifficulty) {
-                interview.currentDifficulty = nextQData.newDifficulty;
+                interview.difficulty = nextQData.newDifficulty;
             }
         }
 
-        const newQ = {
-            questionId: nextQData.questionId, // Might be undefined if AI generated
-            question: nextQData.question,
-            idealAnswer: nextQData.idealAnswer
-        };
-        if (nextQData.options) newQ.options = nextQData.options;
-        if (nextQData.correctOption) newQ.correctOption = nextQData.correctOption;
-        interview.questions.push(newQ);
+        if (nextQData && nextQData.question) {
+            const newQ = {
+                questionId: nextQData.questionId, // Might be undefined if AI generated
+                question: nextQData.question,
+                idealAnswer: nextQData.idealAnswer || "Technical keywords and explanation."
+            };
+            if (nextQData.options) newQ.options = nextQData.options;
+            if (nextQData.correctOption) newQ.correctOption = nextQData.correctOption;
+            interview.questions.push(newQ);
+        } else {
+            console.warn("[Backend] Failed to generate next question, ending interview early.");
+            interview.status = 'completed';
+        }
     } else {
         // Generate final report when interview ends
         let finalReport;
@@ -222,6 +311,8 @@ const submitAnswer = async (req, res) => {
                 questions: interview.questions,
                 overallScore: interview.questions.reduce((acc, q) => acc + (q.rating || 0), 0) / interview.questions.length
             });
+        } else if (interview.focusArea === 'HR') {
+            finalReport = await generateHRFinalReport(interview);
         } else {
             finalReport = await generateFinalReport({
                 ...interview.toObject(),
@@ -234,16 +325,37 @@ const submitAnswer = async (req, res) => {
         interview.overallScore = finalReport.averageScore || finalReport.overallReadinessScore;
         interview.finalReport = finalReport;
 
-        // Send report PDF to user's email immediately if notifications enabled
+        // Send report to user's email immediately if notifications enabled
         try {
-            const pdfBuffer = await generatePdfBuffer(interview);
+            // Generate AI Personalized Email Content
+            const { generateInterviewReportEmail } = require('../services/aiService');
+            const emailContent = await generateInterviewReportEmail({
+                candidateName: req.user.name || 'Candidate',
+                interviewType: interview.focusArea,
+                role: interview.jobRole,
+                overallScore: interview.overallScore,
+                strengths: interview.finalReport.strengths || [],
+                weakAreas: interview.finalReport.weakAreas || [],
+                feedbackSummary: interview.finalReport.candidateSummary || ''
+            });
+
+            // Split Subject and Body
+            let subject = `Your Interview Report - ${interview.jobRole}`;
+            let message = emailContent;
+
+            const subjectMatch = emailContent.match(/Subject:\s*(.*)/i);
+            if (subjectMatch) {
+                subject = subjectMatch[1].trim();
+                message = emailContent.replace(/Subject:.*\n/i, '').trim();
+            }
+
+            // Convert newlines to HTML for email
+            const htmlMessage = message.replace(/\n/g, '<br/>');
+
             await sendEmail({
                 email: req.user.email,
-                subject: `Your Interview Report - ${interview.jobRole}`,
-                message: `<p>Hi ${req.user.name || 'Candidate'},</p><p>Your interview report is attached. Keep practicing and good luck!</p>`,
-                attachments: [
-                    { filename: `Interview_Report_${interview._id}.pdf`, content: pdfBuffer }
-                ]
+                subject: subject,
+                message: htmlMessage
             });
         } catch (err) {
             console.error('Failed to send interview report email:', err.message || err);
@@ -321,10 +433,36 @@ const endInterview = async (req, res) => {
     try {
         // req.user is available via auth middleware
         const pdfBuffer = await generatePdfBuffer(interview);
+        
+        // Generate AI Personalized Email Content
+        const { generateInterviewReportEmail } = require('../services/aiService');
+        const emailContent = await generateInterviewReportEmail({
+            candidateName: req.user.name || 'Candidate',
+            interviewType: interview.focusArea,
+            role: interview.jobRole,
+            overallScore: interview.overallScore,
+            strengths: interview.finalReport.strengths || [],
+            weakAreas: interview.finalReport.weakAreas || [],
+            feedbackSummary: interview.finalReport.candidateSummary || ''
+        });
+
+        // Split Subject and Body
+        let subject = `Your Interview Report - ${interview.jobRole}`;
+        let message = emailContent;
+
+        const subjectMatch = emailContent.match(/Subject:\s*(.*)/i);
+        if (subjectMatch) {
+            subject = subjectMatch[1].trim();
+            message = emailContent.replace(/Subject:.*\n/i, '').trim();
+        }
+
+        // Convert newlines to HTML for email
+        const htmlMessage = message.replace(/\n/g, '<br/>');
+
         await sendEmail({
             email: req.user.email,
-            subject: `Your Interview Report - ${interview.jobRole}`,
-            message: `<p>Hi ${req.user.name || 'Candidate'},</p><p>Your interview report is attached. Congratulations on completing your session!</p>`,
+            subject: subject,
+            message: htmlMessage,
             attachments: [
                 { filename: `Interview_Report_${interview._id}.pdf`, content: pdfBuffer }
             ]
@@ -445,18 +583,54 @@ const sendReportEmail = async (req, res) => {
 
     // Send PDF report by email
     try {
+        console.log(`[Email] Starting report send for interview: ${interview._id}`);
         const pdfBuffer = await generatePdfBuffer(interview);
+        console.log(`[Email] PDF generated successfully (${pdfBuffer.length} bytes)`);
+
+        // Generate AI Personalized Email Content
+        const { generateInterviewReportEmail } = require('../services/aiService');
+        console.log(`[Email] Generating personalized AI content...`);
+        const emailContent = await generateInterviewReportEmail({
+            candidateName: req.user.name || 'Candidate',
+            interviewType: interview.focusArea,
+            role: interview.jobRole,
+            overallScore: interview.overallScore,
+            strengths: interview.finalReport?.strengths || [],
+            weakAreas: interview.finalReport?.weakAreas || [],
+            feedbackSummary: interview.finalReport?.candidateSummary || ''
+        });
+        console.log(`[Email] AI content generated (length: ${emailContent?.length || 0})`);
+
+        if (!emailContent) {
+            throw new Error('AI failed to generate email content');
+        }
+
+        // Split Subject and Body
+        let subject = `Your Interview Report - ${interview.jobRole}`;
+        let message = emailContent;
+
+        const subjectMatch = emailContent.match(/Subject:\s*(.*)/i);
+        if (subjectMatch) {
+            subject = subjectMatch[1].trim();
+            message = emailContent.replace(/Subject:.*\n/i, '').trim();
+        }
+
+        // Convert newlines to HTML for email
+        const htmlMessage = message.replace(/\n/g, '<br/>');
+
+        console.log(`[Email] Handing off to sendEmail utility...`);
         await sendEmail({
             email: req.user.email,
-            subject: `Your Interview Report - ${interview.jobRole}`,
-            message: `<p>Hi ${req.user.name || 'Candidate'},</p><p>Your interview report is attached. Keep practicing and good luck!</p>`,
+            subject: subject,
+            message: htmlMessage,
             attachments: [
                 { filename: `Interview_Report_${interview._id}.pdf`, content: pdfBuffer }
             ]
         });
+        console.log(`[Email] Email process completed.`);
         res.json({ message: 'Report sent successfully' });
     } catch (err) {
-        console.error('Failed to send interview report email:', err.message || err);
+        console.error('[Email] Failed to send interview report email:', err);
         res.status(500).json({ message: 'Failed to send report' });
     }
 };

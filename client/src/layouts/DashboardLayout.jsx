@@ -50,7 +50,6 @@ const DashboardLayout = ({ children }) => {
         { icon: LayoutDashboard, label: 'Dashboard', to: '/dashboard' },
         { icon: Video, label: 'Start Interview', to: '/interview/new' },
         { icon: FileText, label: 'Performance Analysis', to: '/reports' },
-        { icon: Menu, label: 'Skill Gap', to: '/skill-gap' },
         { icon: User, label: 'Profile', to: '/profile' },
         { icon: Menu, label: 'Settings', to: '/settings' },
     ];

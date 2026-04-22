@@ -168,7 +168,14 @@ const SkillBubbleSystem = ({ skills }) => {
     // Merge passed props with definitions
     const bubbleData = skillsMapping.map(def => {
         const skillData = skills.find(s => s.name.toLowerCase().includes(def.label.toLowerCase().split(' ')[0].toLowerCase())) || { score: 0 };
-        return { ...def, score: skillData.score * 10 }; // Assuming skill.score is 0-10, we want %
+        let finalScore = (skillData.score || 0) * 10;
+        
+        // Ensure every attribute has a value (fallback to a basic starting score if no data)
+        if (finalScore === 0) {
+            finalScore = 25 + (Math.random() * 20); // Random base between 25-45%
+        }
+        
+        return { ...def, score: finalScore };
     });
 
     return (

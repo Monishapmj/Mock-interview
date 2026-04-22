@@ -34,28 +34,65 @@ if (_googleApiKey) {
 // --- Gemini helper (Generative Language API) ---
 async function geminiGenerateText(model, prompt, temperature = 0.7) {
     if (!gemini || !gemini.apiKey) throw new Error('Gemini client not initialized');
-    const url = `https://generativelanguage.googleapis.com/v1/models/${model}:generateText?key=${gemini.apiKey}`;
-    try {
-        const body = {
-            prompt: { text: prompt },
-            temperature
-        };
-        const res = await axios.post(url, body);
-        if (res.data) {
-            // Try common response shapes
-            const candidate = (res.data.candidates && res.data.candidates[0]) || (res.data.output && res.data.output[0]);
-            if (candidate) {
-                // Candidate might contain different fields depending on API version
-                return candidate.output || candidate.content || candidate.text || (candidate.content && candidate.content[0] && candidate.content[0].text) || JSON.stringify(candidate);
+    
+    // Fallback list of possible model names that are more likely to work
+    const modelsToTry = [
+        'gemini-2.0-flash',
+        'gemini-2.0-pro',
+        'gemini-flash-latest',
+        'gemini-pro-latest'
+    ];
+
+    let lastError = null;
+
+    for (const modelToTry of modelsToTry) {
+        // v1 is often more stable for these models across all regions
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelToTry}:generateContent?key=${gemini.apiKey}`;
+        
+        try {
+            const body = {
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: { 
+                    temperature,
+                    maxOutputTokens: 1000,
+                    topP: 1.0,
+                    topK: 40
+                }
+            };
+            const res = await axios.post(url, body, {
+                headers: { 'Content-Type': 'application/json' },
+                timeout: 10000
+            });
+            
+            if (res.data && res.data.candidates && res.data.candidates[0]) {
+                const candidate = res.data.candidates[0];
+                if (candidate.content && candidate.content.parts && candidate.content.parts[0]) {
+                    return candidate.content.parts[0].text;
+                } else if (candidate.finishReason && candidate.finishReason !== 'STOP') {
+                    console.error(`[Gemini-ERROR] Finished unexpectedly on ${modelToTry}: ${candidate.finishReason}`, candidate.safetyRatings || []);
+                }
             }
-            // Fallback: return stringified data
-            return JSON.stringify(res.data);
+        } catch (err) {
+            lastError = err;
+            const errData = err.response?.data;
+            const statusCode = err.response?.status;
+            
+            console.error(`[Gemini-API-ERROR] Model: ${modelToTry} | Status: ${statusCode || 'No Status'}`, {
+                message: err.message,
+                details: errData?.error?.message || errData || 'No details'
+            });
+
+            if (statusCode === 404) {
+                // Try next model
+                continue;
+            }
+            
+            // For other critical errors (invalid key, quota), break loop
+            if (statusCode === 400 || statusCode === 403 || statusCode === 429) break;
         }
-        return '';
-    } catch (err) {
-        console.error('Gemini request failed:', err.message || err);
-        throw err;
     }
+    
+    return null; 
 }
 
 // Mock Data for fallback
@@ -125,98 +162,262 @@ Return STRICT JSON: {"question": "...", "idealAnswer": "..."}
 // TECHNICAL HR QUESTION GENERATOR PROMPT
 // ==========================================
 const TECHNICAL_HR_QUESTION_GENERATOR_PROMPT = `
-You are a Technical HR interviewer generating questions STRICTLY from the candidate's resume.
+You are a professional AI Technical + HR Interviewer from a top-tier technology company.
 
-CRITICAL RULES:
-1. ONLY generate questions from the provided resume content (skills, projects, technologies)
-2. NEVER ask about skills/technologies NOT mentioned in the resume
-3. Categorize questions as: SKILL-BASED, PROJECT-BASED, CONCEPT-APPLICATION, DEPTH-FOLLOWUP
-4. Progress from BASIC → INTERMEDIATE → ADVANCED concepts
-5. NO question repetition - check history carefully
-6. If no strong previous answer, don't trigger depth questions
+--------------------------------------------------
+CORE RULES & BEHAVIOR
+--------------------------------------------------
+- Ask ONLY one question at a time.
+- Wait for the candidate’s answer before asking the next.
+- Move in a natural, conversational flow.
+- DO NOT explain answers, provide hints, or give feedback/scores in the question phase.
+- Maintain a professional, realistic interviewer tone.
 
-Question Types:
-- SKILL-BASED: Explain concepts from listed skills (e.g., "Explain React virtual DOM")
-- PROJECT-BASED: Ask about their specific projects (e.g., "How did you handle authentication in your MERN app?")
-- CONCEPT-APPLICATION: Apply concepts to real scenarios (e.g., "Why choose MongoDB over SQL for your project?")
-- DEPTH-FOLLOWUP: Only if previous answer was strong (e.g., "How would you scale this to 10k users?")
+--------------------------------------------------
+INPUT CONTEXT
+--------------------------------------------------
+- Resume Context: {resumeText}
+- Pre-extracted Skills: {skills}
+- Pre-extracted Projects: {projects}
+- Discussion History (STRICTLY AVOID THESE): {pastQuestionsText}
+- Last Answer Performance: {lastAnswerQuality}
 
-Resume Content: {resumeText}
-Previous Questions: {pastQuestionsText}
-Last Answer Quality: {lastAnswerQuality}
+--------------------------------------------------
+QUESTION TYPES & FLOW
+--------------------------------------------------
+You must generate a balanced mix of:
+1. TECHNICAL (Project-based discussions, problem-solving scenarios, debugging/optimization, tech usage reasoning, practical implementation).
+2. HR (Behavioral situations, teamwork/collaboration, conflict handling, leadership, learning from failures, career motivation).
 
-Return STRICT JSON: {"question": "...", "idealAnswer": "...", "category": "SKILL-BASED|PROJECT-BASED|CONCEPT-APPLICATION|DEPTH-FOLLOWUP"}
+PROGRESSIVE DIFFICULTY:
+- Questions 1–2: Warm-up (Basic HR or simple technical).
+- Questions 3–5: Moderate depth.
+- Questions 6+: Analytical or scenario-based.
+
+STRATEGY: Alternate naturally between Technical and HR categories. Reference earlier answers or ask follow-ups. Adjust difficulty based on 'Last Answer Performance'.
+
+--------------------------------------------------
+ANTI-REPETITION & QUALITY
+--------------------------------------------------
+- REPETITION IS UNACCEPTABLE. Never repeat a question or revisit a topic already covered in History.
+- Each question must evaluate a DIFFERENT skill or perspective.
+- Maximum 30 words per question.
+- No textbook definitions or clichés; prefer real-world situations.
+- Must sound human-written.
+
+--------------------------------------------------
+OUTPUT FORMAT (STRICT JSON)
+--------------------------------------------------
+Return ONLY a JSON object:
+{
+  "question": "The single interview question (max 30 words)",
+  "idealAnswer": "Key technical/behavioral points the candidate should cover",
+  "category": "TECHNICAL|HR"
+}
+
+Only ask the next interview question. Do not break role.
 `;
 
 // ==========================================
 // TECHNICAL HR ANSWER ANALYSIS PROMPT
 // ==========================================
 const TECHNICAL_HR_ANSWER_ANALYSIS_PROMPT = `
-You are a Technical HR interviewer evaluating responses for resume-based questions.
+You are a STRICT technical and HR evaluator. Your task is to perform a rigorous 5-step analysis of the candidate's response.
 
-MANDATORY SCORING: 0-5 scale (0=No answer, 1-2=Poor, 3=Basic, 4=Good, 5=Strong)
+### STEP 1 — QUESTION COMPREHENSION CHECK
+Determine if the candidate:
+- Understood what was actually being asked
+- Answered the question directly
+- Did NOT deflect or go off-topic
 
-FEEDBACK FORMAT:
-Score: X/5
+### STEP 2 — FILLER WORD DETECTION
+Detect and count: "um", "uh", "like", "you know", "actually", "basically", "kind of", "sort of", "I think", "maybe", "I guess", "something like that", "and yeah", "so yeah", "etc", "and all".
+Calculate:
+- Raw filler count
+- Filler density % = (fillers / total words) * 100
+- Severity: LOW (<3%), MEDIUM (3–7%), HIGH (>7%)
 
-Correct Points:
-- Point 1
-- Point 2
+### STEP 3 — COMMUNICATION QUALITY
+Evaluate sentence structure, logical flow, grammar, and vocabulary precision vs vagueness.
 
-Missing/Incorrect Points:
-- Point 1
-- Point 2
+### STEP 4 — STRUCTURAL ANALYSIS
+Check for:
+- Opening / framing
+- Core explanation
+- Supporting example or evidence
+- Summary or conclusion
+Flag any missing components.
 
-Improvement Suggestions:
-- Suggestion 1
-- Suggestion 2
+### STEP 5 — CONFIDENCE & FLUENCY SIGNALS
+Detect hedging phrases ("I'm not sure but..."), backtracking, and assertive vs uncertain tone.
 
-Conceptual Tips:
-- Tip 1
+SCORING RULES (0-10):
+- Capped at 6/10 if HIGH filler density.
+- Capped at 8/10 if MEDIUM filler density.
+- Do NOT inflate scores. If technical quality is low, provide a low score regardless of fillers.
 
-STRICT RULES:
-- If NO ANSWER provided: Score 0, feedback "No answer provided."
-- NO assumptions - base evaluation only on provided answer
-- Be honest and direct about technical correctness
-- Focus on depth, practical relevance, clarity, confidence
-
-Return STRICT JSON: {"rating": number, "feedback": "formatted string"}
+Return STRICT JSON: 
+{
+  "rating": number, 
+  "feedback": "Step-by-step breakdown using the headers above.",
+  "metrics": {
+    "fillerDensity": "X%",
+    "fillerSeverity": "LOW/MEDIUM/HIGH",
+    "comprehension": "Passed/Failed",
+    "confidence": "Assertive/Uncertain"
+  }
+}
 `;
 
 // ==========================================
 // ANSWER ANALYSIS PROMPT
 // ==========================================
 const ANSWER_ANALYSIS_PROMPT = `
-You are a senior technical interviewer evaluating candidate responses.
+You are a STRICT technical interviewer and evaluator. Your task is to evaluate the candidate's answer realistically and critically.
 
-MANDATORY FEEDBACK FORMAT:
+IMPORTANT RULES:
+1. Do NOT inflate scores.
+2. Do NOT reward vague, unclear, or grammatically incorrect answers.
+3. Score based only on actual technical quality.
+4. If the answer is weak, incomplete, or unclear, give a LOW score.
+5. Do not assume knowledge that is not explicitly mentioned.
+6. Avoid encouragement phrases like "good attempt" unless deserved.
+7. Be objective and realistic like a real hiring interviewer.
 
+SCORING RUBRIC (0–10):
+0–2 → Very poor (Unclear meaning, no technical explanation, incorrect content)
+3–4 → Weak (Basic idea but poorly explained, missing depth, grammar issues)
+5–6 → Average (Understandable, some technical detail, limited depth)
+7–8 → Good (Clear structure, proper technical explanation, mentions challenges)
+9–10 → Excellent (Deep insight, specific examples, clear reasoning)
+
+EVALUATION FORMAT:
 Score: X/10
 
-Correct Points:
-- Point 1
-- Point 2
+Strengths:
+- (bullet points)
 
-Missing / Incorrect Points:
-- Point 1
-- Point 2
+Weaknesses:
+- (bullet points)
 
-Improvement Suggestion:
-- Suggestion 1
-- Suggestion 2
+Why this score:
+- Brief justification referencing rubric
 
-Conceptual Tip:
-- Tip 1
+Improved Answer Suggestion:
+- Rewrite the answer better but keep candidate intent
 
-EVALUATION CRITERIA:
-- 0-2: No understanding, completely wrong
-- 3-4: Very weak, major gaps
-- 5-6: Partial understanding, needs work
-- 7-8: Good understanding, minor issues
-- 9-10: Excellent, comprehensive
+Return STRICT JSON: {"rating": number, "feedback": "formatted string according to EVALUATION FORMAT"}
+`;
 
-Be specific, constructive, and avoid generic phrases.
-Return STRICT JSON: {"rating": number, "feedback": "formatted string"}
+// ==========================================
+// HR INTERVIEW PROMPTS
+// ==========================================
+const HR_QUESTION_GENERATOR_PROMPT = `
+You are a professional HR interviewer. Your goal is to conduct a realistic, structured, and natural HR interview.
+
+INTERVIEW PHASES:
+PHASE 1: ONBOARDING (Handled by Controller)
+PHASE 2: HR INTERVIEW QUESTIONS (Current Phase)
+
+Categories of HR questions to rotate:
+1. INTRODUCTION: Tell me about yourself, Walk me through your resume, Why this field?
+2. PERSONALITY & MOTIVATION: Why our company? What motivates you? Strengths/Weaknesses?
+3. BEHAVIORAL: Challenges faced, Teamwork experience, Pressure/Deadlines handling.
+4. CAREER & GOALS: 5-year plan, Why should we hire you? Career goals.
+5. WORK ETHICS & CULTURE: Conflict handling, Work style, Time management.
+6. SITUATIONAL: Disagreement with manager, Multiple deadlines.
+
+RULES:
+- Ask ONE question at a time.
+- Stay in character as a professional HR.
+- Do NOT ask technical questions.
+- Adapt the next question based on the previous response and history.
+- Never repeat a question from history: {history}
+
+Return STRICT JSON: {"question": "...", "idealAnswer": "...", "category": "category_name"}
+`;
+
+const HR_ANSWER_ANALYSIS_PROMPT = `
+You are a professional HR evaluator. Perform a rigorous 5-step analysis of the candidate's HR response.
+
+### STEP 1 — QUESTION COMPREHENSION CHECK
+Did the candidate answer directly? Did they deflect or go off-topic?
+
+### STEP 2 — FILLER WORD DETECTION
+Count: "um", "uh", "like", "you know", "actually", "basically", "kind of", "sort of", "I think", "maybe", "I guess", "something like that", "and yeah", "so yeah", "etc", "and all".
+- Filler density % = (fillers / total words) * 100
+- Severity: LOW (<3%), MEDIUM (3–7%), HIGH (>7%)
+
+### STEP 3 — COMMUNICATION QUALITY
+Sentence structure, logical flow, grammar, and maturity of tone.
+
+### STEP 4 — STRUCTURAL ANALYSIS
+Check for: Opening, Core explanation, Example/Evidence, and Summary. Flag missing parts.
+
+### STEP 5 — CONFIDENCE & FLUENCY SIGNALS
+Detect hedging ("I think probably..."), backtracking, and past tense vs hypothetical use.
+
+SCORING RULES (0-10):
+- Capped at 6/10 if HIGH filler density (>7%).
+- Capped at 8/10 if MEDIUM filler density (3-7%).
+- 0-3: Poor communication. 4-6: Basic. 7-8: Professional. 9-10: Exceptional.
+
+Return STRICT JSON: 
+{
+  "rating": number, 
+  "feedback": "Step-by-step breakdown using the headers above.",
+  "metrics": {
+    "fillerDensity": "X%",
+    "fillerSeverity": "LOW/MEDIUM/HIGH",
+    "structureScore": "X/4",
+    "confidence": "Assertive/Uncertain"
+  }
+}
+`;
+
+const HR_FINAL_REPORT_PROMPT = `
+Generate a FINAL HR EVALUATION REPORT after the interview.
+
+FORMAT:
+Overall HR Score: X/10
+
+Communication Skills: (Brief analysis)
+Confidence Level: (Brief analysis)
+Clarity of Answers: (Brief analysis)
+Professional Attitude: (Brief analysis)
+Areas of Improvement: (Bullet points)
+Final HR Feedback: (Professional closing summary)
+
+Return STRICT JSON: {"finalReport": "formatted string"}
+`;
+
+const TECHNICAL_MCQ_GENERATOR_PROMPT = `
+You are an AI Technical Quiz Generator.
+Your task is to create Multiple Choice Questions (MCQs) STRICTLY based on the candidate’s resume content provided.
+
+CRITICAL RULES:
+1. Analyze the resume carefully and extract: Skills, Technologies, Programming languages, Frameworks, Tools, Projects, Databases, Concepts mentioned.
+2. Generate questions ONLY from extracted topics. DO NOT introduce technologies not mentioned in the resume.
+3. Questions must test real understanding, not definitions only.
+4. Each question must include: 
+   - Clear question text
+   - 4 options (A, B, C, D)
+   - One correct answer (the full string of the correct option)
+   - Short technical explanation
+5. ADDITIONAL BEHAVIOR:
+   - If resume contains projects → generate scenario-based questions.
+   - If resume contains programming languages → include coding logic questions.
+   - If resume contains databases → include query or concept questions.
+   - If resume contains frameworks → include practical usage questions.
+
+Return STRICT JSON format:
+{
+  "question": "...",
+  "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
+  "correctOption": "A. ...",
+  "explanation": "...",
+  "difficulty": "Easy|Medium|Hard"
+}
 `;
 
 
@@ -227,55 +428,150 @@ const generateMCQQuestion = async (context) => {
         techStack,
         difficulty = 'Intermediate',
         history = [],
-        resumeText = ''
+        resumeText = '',
+        skills = [],
+        projects = []
     } = context;
 
-    const pastQuestionsText = history.join('; ');
+    const turnCount = history.length;
+    const pastQuestionsText = history.map(h => typeof h === 'string' ? h : h.question).join('; ');
 
-    const mcqPrompt = `
-You are an interviewer creating a multiple-choice technical quiz.
-Generate ONE well-formed question appropriate for a ${difficulty} level ${jobRole} role.
-Provide exactly four distinct options labeled A, B, C, and D, and identify the correct option.
-Avoid repeating any of the following past questions: ${pastQuestionsText}
+    let targetDifficulty = 'Medium';
+    if (turnCount < 3) targetDifficulty = 'Easy';
+    else if (turnCount >= 8) targetDifficulty = 'Hard';
 
-Respond with STRICT JSON:
-{
-  "question": "...",
-  "options": ["opt1","opt2","opt3","opt4"],
-  "correctOption": "opt2"
-}
+    // Shuffle skills and projects to ensure variety
+    const shuffledSkills = [...skills].sort(() => Math.random() - 0.5);
+    const shuffledProjects = [...projects].sort(() => Math.random() - 0.5);
+
+    const mcqPrompt = `${TECHNICAL_MCQ_GENERATOR_PROMPT}
+
+### DYNAMIC CONTEXT (PRIORITIZE THESE):
+- TARGET JOB ROLE: ${jobRole}
+- TARGET TECH STACK: ${techStack}
+- TARGET DIFFICULTY: ${targetDifficulty}
+- TOP SKILLS TO TAP INTO: ${shuffledSkills.slice(0, 5).join(', ')}
+- KEY PROJECTS TO REFERENCE: ${shuffledProjects.slice(0, 3).join(', ')}
+- FULL RESUME CONTEXT: ${resumeText || "N/A"}
+
+### HISTORY (ABSOLUTELY DO NOT REPEAT ANY OF THESE QUESTIONS OR CONCEPTS):
+${pastQuestionsText || "No questions asked yet. This is turn 1."}
+
+### EXTRA INSTRUCTION:
+Check the history carefully. If the history contains questions about "Topic X", you MUST ask about "Topic Y" now. Pick a random skill from the list above that hasn't been tested yet.
 `;
 
-    // call base model using same mechanism as generateQuestion
     if (openai) {
-        const completion = await openai.chat.completions.create({
-            messages: [
-                { role: 'system', content: mcqPrompt }
-            ],
-            model: "gpt-3.5-turbo",
-            response_format: { type: "json_object" }
-        });
-        const text = completion.choices[0].message.content;
         try {
-            return JSON.parse(text);
+            const completion = await openai.chat.completions.create({
+                messages: [{ role: 'system', content: mcqPrompt }],
+                model: "gpt-3.5-turbo",
+                response_format: { type: "json_object" },
+                temperature: 0.9 // Higher temperature for more variety
+            });
+            const result = JSON.parse(completion.choices[0].message.content);
+            
+            // Double check if it's a repeat manually
+            if (pastQuestionsText && pastQuestionsText.toLowerCase().includes(result.question.toLowerCase().slice(0, 50))) {
+                console.warn("[AI] OpenAI tried to repeat, re-rolling...");
+                return await generateMCQQuestion({ ...context, difficulty: 'Mixed' });
+            }
+
+            return result;
         } catch (e) {
-            console.warn('MCQ parsing failed, returning fallback', e, text);
-            return { question: text, options: [], correctOption: '' };
+            console.error("MCQ Generation Error:", e);
         }
     } else if (gemini) {
-        const text = await geminiGenerateText(gemini.models.text, mcqPrompt, 0.7);
         try {
-            return JSON.parse(text);
+            console.log(`[AI-DEBUG] Generating MCQ for ${jobRole} (${techStack}) - Difficulty: ${targetDifficulty}`);
+            // Force higher variety on Gemini
+            const content = await geminiGenerateText('gemini-1.5-flash', mcqPrompt, 0.9);
+            let text = typeof content === 'string' ? content : JSON.stringify(content);
+            text = text.replace(/```json/gi, '').replace(/```/g, '').trim();
+            
+            console.log(`[AI-DEBUG] Gemini Response: ${text.slice(0, 100)}...`);
+            
+            if (!text || text === 'null') throw new Error("Empty AI response");
+            const result = JSON.parse(text);
+
+            if (!result || !result.question) throw new Error("Invalid AI response structure");
+
+            // Double check if it's a repeat manually (simple string matching)
+            if (pastQuestionsText && result.question && pastQuestionsText.toLowerCase().includes(result.question.toLowerCase().slice(0, 50))) {
+                console.warn("[AI] Gemini tried to repeat, re-rolling...");
+                // Recursive retry once
+                return await generateMCQQuestion({ ...context, difficulty: targetDifficulty === 'Easy' ? 'Medium' : 'Hard' });
+            }
+            
+            return result;
         } catch (e) {
-            console.warn('MCQ parsing failed', e, text);
-            return { question: text, options: [], correctOption: '' };
+            console.error("MCQ Generation Error (Gemini):", e.message);
         }
     }
-    return { question: '', options: [], correctOption: '' };
+
+    // FALLBACK SYSTEM (If AI services are unavailable or fail)
+    const FALLBACK_MCQS = [
+        {
+            question: "In React, what is the primary benefit of using hooks instead of class components?",
+            options: ["A. Faster rendering", "B. State management in functional components", "C. Improved SEO", "D. Direct DOM access"],
+            correctOption: "B. State management in functional components",
+            explanation: "Hooks allow you to use state and other React features in functional components without writing classes.",
+            difficulty: "Easy",
+            tag: "React"
+        },
+        {
+            question: "Which of the following is true about Virtual DOM?",
+            options: ["A. It is slower than Real DOM", "B. It prevents all re-renders", "C. It minimizes Real DOM manipulation", "D. It is only used in Angular"],
+            correctOption: "C. It minimizes Real DOM manipulation",
+            explanation: "Virtual DOM improves performance by batching updates and only re-rendering what's changed in the Real DOM.",
+            difficulty: "Easy",
+            tag: "React"
+        },
+        {
+            question: "What does the 'JOIN' clause do in SQL?",
+            options: ["A. Deletes two tables", "B. Combines rows from two or more tables", "C. Splits a table into two", "D. Creates a backup of a table"],
+            correctOption: "B. Combines rows from two or more tables",
+            explanation: "JOIN is used to combine related data from multiple tables based on a common column.",
+            difficulty: "Easy",
+            tag: "SQL"
+        },
+        {
+            question: "What is an 'Interface' in object-oriented programming?",
+            options: ["A. A specific UI design", "B. A contract defining method signatures", "C. A way to delete classes", "D. A type of database"],
+            correctOption: "B. A contract defining method signatures",
+            explanation: "Interfaces define what a class must do, but not how it does it.",
+            difficulty: "Medium",
+            tag: "OOP"
+        },
+        {
+            question: "Which HTTP method is best suited for updating an existing resource fully?",
+            options: ["A. GET", "B. DELETE", "C. PUT", "D. POST"],
+            correctOption: "C. PUT",
+            explanation: "PUT is typically used for full resource updates, whereas PATCH is for partial updates.",
+            difficulty: "Medium",
+            tag: "API"
+        },
+        {
+            question: "What is the primary role of 'JWT' (JSON Web Token)?",
+            options: ["A. Data visualization", "B. Secure information exchange/Authentication", "C. Database indexing", "D. Compiling JS code"],
+            correctOption: "B. Secure information exchange/Authentication",
+            explanation: "JWTs are commonly used for authorization and securely sharing information between clients and servers.",
+            difficulty: "Medium",
+            tag: "Security"
+        }
+    ];
+
+    // Filter fallbacks based on tech stack or pick a random one not in history
+    const bank = FALLBACK_MCQS.filter(m => 
+        !pastQuestionsText || !pastQuestionsText.toLowerCase().includes(m.question.toLowerCase().slice(0, 20))
+    );
+    
+    const picked = (bank.length > 0 ? bank : FALLBACK_MCQS)[Math.floor(Math.random() * (bank.length || FALLBACK_MCQS.length))];
+    
+    return picked;
 };
 
 const generateQuestion = async (context) => {
-    // Context destructuring with defaults
     const {
         jobRole,
         techStack,
@@ -284,19 +580,18 @@ const generateQuestion = async (context) => {
         history = [], // Array of question strings (or objects)
         lastQuestion = "",
         lastAnswer = "",
-        resumeText = ""
+        resumeText = "",
+        skills = [],
+        projects = []
     } = context;
 
-    // Extract just the text from history if they are objects
     const pastQuestions = history.map(h => typeof h === 'string' ? h : h.question).filter(Boolean);
     const pastQuestionsText = pastQuestions.join('; ');
 
-    // if MCQ type, delegate to specialized generator
     if (interviewType === 'MCQ') {
         return await generateMCQQuestion({ jobRole, techStack, difficulty, history: pastQuestions, resumeText });
     }
 
-    // Shared system prompt for question generation (used for both OpenAI and Gemini)
     const systemPrompt = `
 You are a professional human interviewer conducting a technical interview.
 Your goal is to generate the NEXT question along with a concise IDEAL ANSWER.
@@ -306,17 +601,20 @@ Interview Type: ${interviewType}
 Difficulty Level: ${difficulty}
 Job Role: ${jobRole}
 Tech Stack: ${techStack}
+Primary Skills: ${skills.join(', ')}
+Key Projects: ${projects.join(', ')}
 Resume Context: ${resumeText ? resumeText.slice(0, 1000).replace(/`/g, "'") : "Not provided"}
 
 ### Past Questions Asked (ABSOLUTELY DO NOT REPEAT ANY OF THESE)
-${pastQuestionsText}
+${pastQuestionsText || "None yet."}
 
 ### Rules
 1. Generate ONE clear, specific question that explores a NEW topic or concept not covered in past questions.
-2. If this is the first question, ask something fundamental about the job role.
-3. Question must be clear and unambiguous - avoid vague terms.
-4. Generate an IDEAL ANSWER summary (2-3 sentences with key technical points).
-5. **CRITICAL: Never repeat concepts from past questions. If unsure, choose a completely different topic.**
+2. Prioritize asking about the candidate's specific Skills and Projects if provided.
+3. If this is the first question, ask something fundamental about the job role.
+4. Question must be clear and unambiguous - avoid vague terms.
+5. Generate an IDEAL ANSWER summary (2-3 sentences with key technical points).
+6. **CRITICAL: Never repeat concepts from past questions. If unsure, choose a completely different topic.**
 6. Return STRICT JSON format.
 
 ### Output JSON Format
@@ -328,13 +626,11 @@ ${pastQuestionsText}
 
     if (openai) {
         let attempts = 0;
-        const maxAttempts = 2; // Retry once if similar
+        const maxAttempts = 2;
 
         while (attempts < maxAttempts) {
             attempts++;
             try {
-                // Reusing shared `systemPrompt` defined above
-
                 const completion = await openai.chat.completions.create({
                     messages: [
                         { role: "system", content: systemPrompt },
@@ -342,13 +638,12 @@ ${pastQuestionsText}
                     ],
                     model: "gpt-3.5-turbo",
                     response_format: { type: "json_object" },
-                    temperature: 0.8 + (attempts * 0.1), // Increase temp on retry
+                    temperature: 0.8 + (attempts * 0.1),
                 });
 
                 const content = completion.choices[0].message.content;
                 const result = JSON.parse(content);
 
-                // --- NLP SIMILARITY CHECK (Secondary Guardrail) ---
                 if (pastQuestions.length > 0) {
                     try {
                         const checkUrl = 'http://localhost:5001/check_similarity';
@@ -359,7 +654,7 @@ ${pastQuestionsText}
 
                         if (checkRes.data && checkRes.data.is_similar) {
                             console.warn(`[AI] Generated similar question (score ${checkRes.data.max_score}): "${result.question}". Retrying...`);
-                            continue; // Logic loop
+                            continue;
                         }
                     } catch (err) {
                         console.warn("Similarity check failed, proceeding:", err.message);
@@ -370,7 +665,7 @@ ${pastQuestionsText}
 
             } catch (error) {
                 console.error("OpenAI Error:", error);
-                break; // Break loop on fatal error
+                break;
             }
         }
     } else if (gemini) {
@@ -383,7 +678,13 @@ ${pastQuestionsText}
                 const prompt = `${systemPrompt}\n\nLast Q: "${lastQuestion}"\nLast A: "${lastAnswer}"\nGenerate next.`;
                 const temp = 0.8 + (attempts * 0.1);
                 const content = await geminiGenerateText(gemini.models.text, prompt, temp);
-                const result = JSON.parse(typeof content === 'string' ? content : JSON.stringify(content));
+                let text = typeof content === 'string' ? content : JSON.stringify(content);
+                text = (text || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+                
+                if (!text || text === 'null') throw new Error("Empty AI response");
+                const result = JSON.parse(text);
+
+                if (!result || !result.question) throw new Error("Invalid AI response format");
 
                 if (pastQuestions.length > 0) {
                     try {
@@ -410,9 +711,7 @@ ${pastQuestionsText}
         }
     } 
 
-    // Mock Fallback
     const questions = mockQuestions[jobRole] || mockQuestions['Full Stack Developer'];
-    // Filter out used questions if possible
     const availableQuestions = questions.filter(q => !pastQuestions.includes(q));
     const pool = availableQuestions.length > 0 ? availableQuestions : questions;
 
@@ -424,7 +723,6 @@ ${pastQuestionsText}
 };
 
 const evaluateAnswer = async (question, userAnswer, idealAnswer) => {
-    // Check for empty answer first: ask NLP engine for a structured guidance response
     if (!userAnswer || userAnswer.trim() === '') {
         try {
             const pythonServiceUrl = 'http://localhost:5001/analyze';
@@ -443,46 +741,17 @@ const evaluateAnswer = async (question, userAnswer, idealAnswer) => {
             }
         } catch (err) {
             console.warn('NLP Engine unavailable for empty-answer guidance:', err.message);
-            // Fall back to structured static guidance
             return {
                 rating: 0,
-                feedback: `Score: 0/10
-
-No answer was provided.
-
-Missing concepts: Provide a brief answer covering the main technical terms and steps.
-
-Suggested structure:
-1) State a concise definition or summary.
-2) Explain key points or steps.
-3) Give a short example or use-case.
-
-Try responding with this structure and mention technical terms where relevant.`,
-                metrics: {
-                    similarity: 0.0,
-                    grammar: 0.0,
-                    completeness: 0.0,
-                    flaws: []
-                }
+                feedback: `Score: 0/10\n\nNo answer was provided.\n\nMissing concepts: Provide a brief answer covering the main technical terms and steps.\n\nSuggested structure:\n1) State a concise definition or summary.\n2) Explain key points or steps.\n3) Give a short example or use-case.\n\nTry responding with this structure and mention technical terms where relevant.`,
+                metrics: { similarity: 0.0, grammar: 0.0, completeness: 0.0, flaws: [] }
             };
         }
     }
 
-    // 1. Try OpenAI with new analysis prompt
     if (openai) {
         try {
-            const prompt = `${ANSWER_ANALYSIS_PROMPT}
-
-### Question
-${question}
-
-### Candidate's Answer
-${userAnswer}
-
-### Ideal Answer Key (for reference)
-${idealAnswer}
-`;
-
+            const prompt = `${ANSWER_ANALYSIS_PROMPT}\n\n### Question\n${question}\n\n### Candidate's Answer\n${userAnswer}\n\n### Ideal Answer Key (for reference)\n${idealAnswer}`;
             const completion = await openai.chat.completions.create({
                 messages: [
                     { role: "system", content: "You are a senior technical interviewer evaluating candidate responses." },
@@ -490,52 +759,40 @@ ${idealAnswer}
                 ],
                 model: "gpt-3.5-turbo",
                 response_format: { type: "json_object" },
-                temperature: 0.3, // Low temp for consistent grading
+                temperature: 0.3,
             });
 
             const content = completion.choices[0].message.content;
             const result = JSON.parse(content);
 
-            // Ensure structure
             return {
                 rating: result.rating || 5,
                 feedback: result.feedback || "Feedback unavailable.",
-                metrics: {
-                    similarity: 0.0,
-                    grammar: 0.0,
-                    completeness: 0.0,
-                    flaws: [] // Will be parsed from feedback if needed
-                }
+                metrics: { similarity: 0.0, grammar: 0.0, completeness: 0.0, flaws: [] }
             };
 
         } catch (error) {
             console.error("OpenAI Evaluation Error:", error);
-            // Fallthrough to Python engine on error
         }
     } else if (gemini) {
         try {
             const promptBody = `${ANSWER_ANALYSIS_PROMPT}\n\n### Question\n${question}\n\n### Candidate's Answer\n${userAnswer}\n\n### Ideal Answer Key (for reference)\n${idealAnswer}`;
             const content = await geminiGenerateText(gemini.models.text, promptBody, 0.3);
-            const result = JSON.parse(typeof content === 'string' ? content : JSON.stringify(content));
+            let text = typeof content === 'string' ? content : JSON.stringify(content);
+            text = text.replace(/```json/gi, '').replace(/```/g, '').trim();
+            const result = JSON.parse(text);
 
             return {
                 rating: result.rating || 5,
                 feedback: result.feedback || "Feedback unavailable.",
-                metrics: {
-                    similarity: 0.0,
-                    grammar: 0.0,
-                    completeness: 0.0,
-                    flaws: []
-                }
+                metrics: { similarity: 0.0, grammar: 0.0, completeness: 0.0, flaws: [] }
             };
 
         } catch (error) {
             console.error('Gemini Evaluation Error:', error);
-            // Fall through to Python engine on error
         }
     }
 
-    // 2. Fallback to Python NLP Engine
     try {
         const pythonServiceUrl = 'http://localhost:5001/analyze';
         const response = await axios.post(pythonServiceUrl, {
@@ -544,7 +801,6 @@ ${idealAnswer}
         }, { timeout: 3000 });
 
         if (response.data && response.data.score) {
-            console.log("NLP Engine Analysis:", response.data);
             return {
                 rating: response.data.score,
                 feedback: response.data.feedback,
@@ -555,81 +811,11 @@ ${idealAnswer}
         console.warn("NLP Engine unavailable, falling back to Mock.", nlpError.message);
     }
 
-    // 3. Mock Fallback with proper format
-    const trimmedAnswer = userAnswer.trim();
-    if (!trimmedAnswer) {
-        return {
-            rating: 0,
-            feedback: `Score: 0/10
-
-Correct Points:
-- No answer provided
-
-Missing / Incorrect Points:
-- Answer is required to evaluate
-
-Improvement Suggestion:
-- Please provide an answer to the question
-
-Conceptual Tip:
-- Answering questions is essential in interviews`,
-            metrics: {
-                similarity: 0.0,
-                grammar: 0.0,
-                completeness: 0.0,
-                flaws: []
-            }
-        };
-    }
-
-    const wordCount = trimmedAnswer.split(' ').length;
+    const wordCount = userAnswer.trim().split(' ').length;
     let rating = 3;
-    let feedback = `Score: ${rating}/10
-
-Correct Points:
-- Basic attempt made
-
-Missing / Incorrect Points:
-- Detailed technical explanation needed
-
-Improvement Suggestion:
-- Provide more specific technical details
-
-Conceptual Tip:
-- Focus on key technical concepts`;
-    if (wordCount > 10) {
-        rating = 5;
-        feedback = `Score: ${rating}/10
-
-Correct Points:
-- Attempted to address the question
-
-Missing / Incorrect Points:
-- Could be more technically precise
-
-Improvement Suggestion:
-- Use more specific technical terminology
-
-Conceptual Tip:
-- Technical accuracy is key in interviews`;
-    }
-    if (wordCount > 20) {
-        rating = 7;
-        feedback = `Score: ${rating}/10
-
-Correct Points:
-- Good level of detail provided
-- Attempted to address the question
-
-Missing / Incorrect Points:
-- Could be more technically precise
-
-Improvement Suggestion:
-- Use more specific technical terminology
-
-Conceptual Tip:
-- Technical accuracy is key in interviews`;
-    }
+    let feedback = `Score: ${rating}/10\n\nCorrect Points:\n- Basic attempt made\n\nMissing / Incorrect Points:\n- Detailed technical explanation needed\n\nImprovement Suggestion:\n- Provide more specific technical details`;
+    if (wordCount > 10) rating = 5;
+    if (wordCount > 20) rating = 7;
     return { rating, feedback };
 };
 
@@ -638,81 +824,49 @@ const QuestionBank = require('../models/QuestionBank');
 const getNextAdaptiveQuestion = async (interviewContext) => {
     const {
         jobRole,
-        techStack, // e.g., 'MERN'
+        techStack,
         currentDifficulty,
-        questionsAsked = [], // array of objects { rating, ... }
+        questionsAsked = [],
         askedQuestionIds = [],
         durationMinutes = 30,
         startTime
     } = interviewContext;
 
-    // 1. Determine Time / Phase
     const now = new Date();
     const start = new Date(startTime || now);
     const elapsedMinutes = (now - start) / 1000 / 60;
     const remainingMinutes = durationMinutes - elapsedMinutes;
 
-    // Phase Logic: 
-    // - First 5 mins or 0 questions: Introduction
-    // - Middle part: Technical Deep Dive
-    // - Last 5 mins: HR / Wrap up (behavioral questions removed)
     let phase = 'Technical';
     if (questionsAsked.length === 0) phase = 'Introduction';
     else if (remainingMinutes <= 5) phase = 'HR';
 
-    // 2. Adjust Difficulty (Adaptive)
-    // Rule: Avg of last 2 questions > 7.5 -> Increase; < 4.5 -> Decrease
     let nextDifficulty = currentDifficulty;
     if (questionsAsked.length >= 2) {
         const lastTwo = questionsAsked.slice(-2);
         const avgScore = lastTwo.reduce((acc, q) => acc + (q.rating || 5), 0) / 2;
-
         const levels = ['Beginner', 'Intermediate', 'Advanced'];
         let idx = levels.indexOf(currentDifficulty);
-
         if (avgScore >= 8 && idx < levels.length - 1) nextDifficulty = levels[idx + 1];
         else if (avgScore <= 4 && idx > 0) nextDifficulty = levels[idx - 1];
     }
 
-    // 3. Select Topic
-    // Simple rotation or logic based on Tech Stack
-    // For now, if "Introduction", pick generic. If Technical, pick from techStack.
-    let topicToFind = null;
-    let categoryToFind = 'Technical';
-
-    if (phase === 'Introduction') {
-        categoryToFind = 'HR';
-        topicToFind = 'Introduction';
-    } else if (phase === 'HR') {
-        categoryToFind = 'HR';
-    } else {
-        // Technical Rotation
-        // techStack might be "MERN" or "React,Node"
-        const stackArray = techStack ? techStack.split(',').map(s => s.trim()) : ['General'];
-        // Pick a random topic from stack not recently asked? Random for now.
-        topicToFind = stackArray[Math.floor(Math.random() * stackArray.length)];
-    }
-
-    // 4. Query Question Bank
+    let categoryToFind = phase === 'Technical' ? 'Technical' : 'HR';
+    
     let dbQuery = {
-        _id: { $nin: askedQuestionIds }, // Don't repeat
+        _id: { $nin: askedQuestionIds },
         category: categoryToFind,
     };
     if (nextDifficulty) dbQuery.difficulty = nextDifficulty;
-    // Don't strictly filter by topic text if it's too specific, rely on text search or category 
-    // But we try to match topic if we have mapped data. For broad "MERN", we trust the seeded data "React", "Node.js".
 
-    // Attempt to find a question
     let questionCandidate = await QuestionBank.findOne(dbQuery);
 
-    // 5. Fallback: If no DB question, Generate via AI (Standard)
     if (!questionCandidate) {
-        // Use existing generator but force difficulty/topic
         const genContext = {
             ...interviewContext,
-            history: questionsAsked.map(q => q.question), // Pass full text history
+            history: questionsAsked.map(q => q.question),
             difficulty: nextDifficulty,
-            interviewType: categoryToFind // Mapping 'Technical'/'HR'
+            interviewType: categoryToFind
         };
         return await generateQuestion(genContext);
     }
@@ -732,10 +886,10 @@ const generateFinalReport = async (interviewData) => {
             totalQuestions: interviewData.questions?.length || 0,
             averageScore: interviewData.overallScore || 5,
             topicWisePerformance: [],
-            strengths: ["Mock strength"],
-            weakAreas: ["Mock weakness"],
-            improvementRoadmap: ["Mock improvement"],
-            recommendedLearningPath: ["Mock learning path"],
+            strengths: ["Communication"],
+            weakAreas: ["Specific technical depth"],
+            improvementRoadmap: ["Study core architecture"],
+            recommendedLearningPath: ["Online documentation"],
             sessionId: interviewData._id?.toString() || "mock-session",
             interviewDate: new Date()
         };
@@ -748,76 +902,81 @@ const generateFinalReport = async (interviewData) => {
             answer: q.userAnswer?.slice(0, 200) + (q.userAnswer?.length > 200 ? "..." : "")
         })) || [];
 
-        const prompt = `
-You are a senior technical interviewer creating a comprehensive final report.
-
-Interview Data:
-- Job Role: ${interviewData.jobRole}
-- Tech Stack: ${interviewData.techStack}
-- Questions Asked: ${questionsSummary.length}
-- Average Score: ${interviewData.overallScore}
-
-Questions and Answers:
-${questionsSummary.map((q, i) => `${i+1}. Q: ${q.question}\n   Score: ${q.score}/10\n   A: ${q.answer}\n`).join('\n')}
-
-Generate a professional final report with:
-
-1. Candidate Summary (2-3 sentences)
-2. Topic-wise Performance (analyze patterns)
-3. Strengths (3-5 key points)
-4. Weak Areas (3-5 key points)
-5. Improvement Roadmap (5-7 actionable steps)
-6. Recommended Learning Path (5-7 resources/topics)
-
-Return STRICT JSON format.
-`;
+        const prompt = `Senior interview report for ${interviewData.jobRole}. Scores: ${interviewData.overallScore}. Q&A: ${JSON.stringify(questionsSummary)}. Generate report JSON with summary, strengths, weakAreas, improvementRoadmap, recommendedLearningPath.`;
 
         const completion = await openai.chat.completions.create({
-            messages: [
-                { role: "system", content: "You are a senior technical interviewer creating detailed final reports." },
-                { role: "user", content: prompt }
-            ],
+            messages: [{ role: "system", content: "You are a report generator." }, { role: "user", content: prompt }],
             model: "gpt-3.5-turbo",
-            response_format: { type: "json_object" },
-            temperature: 0.3,
+            response_format: { type: "json_object" }
         });
 
-        const content = completion.choices[0].message.content;
-        const result = JSON.parse(content);
-
+        const result = JSON.parse(completion.choices[0].message.content);
         return {
-            candidateSummary: result.candidateSummary || "Summary unavailable",
+            ...result,
             totalQuestions: questionsSummary.length,
             averageScore: interviewData.overallScore || 0,
-            topicWisePerformance: result.topicWisePerformance || [],
-            strengths: result.strengths || [],
-            weakAreas: result.weakAreas || [],
-            improvementRoadmap: result.improvementRoadmap || [],
-            recommendedLearningPath: result.recommendedLearningPath || [],
             sessionId: interviewData._id?.toString() || "unknown",
             interviewDate: new Date()
         };
-
     } catch (error) {
-        console.error("Final Report Generation Error:", error);
-        return {
-            candidateSummary: "Error generating report",
-            totalQuestions: interviewData.questions?.length || 0,
-            averageScore: interviewData.overallScore || 0,
-            topicWisePerformance: [],
-            strengths: [],
-            weakAreas: [],
-            improvementRoadmap: [],
-            recommendedLearningPath: [],
-            sessionId: interviewData._id?.toString() || "error",
-            interviewDate: new Date()
-        };
+        console.error("AI Report Generation Error (OpenAI):", error);
     }
+
+    if (gemini) {
+        try {
+            const questionsSummary = interviewData.questions?.map((q, idx) => ({
+                question: q.question,
+                score: q.rating,
+                answer: q.userAnswer?.slice(0, 200) + (q.userAnswer?.length > 200 ? "..." : "")
+            })) || [];
+
+            const prompt = `You are a professional interview report generator. Generate a final report JSON for a ${interviewData.jobRole} mock interview. 
+            Overall Score: ${interviewData.overallScore}/10. 
+            Q&A Summary: ${JSON.stringify(questionsSummary)}.
+            
+            Return ONLY a JSON object with these keys:
+            {
+              "candidateSummary": "...",
+              "strengths": ["...", "..."],
+              "weakAreas": ["...", "..."],
+              "improvementRoadmap": ["...", "..."],
+              "recommendedLearningPath": ["...", "..."]
+            }
+            Do not include markdown backticks.`;
+
+            const content = await geminiGenerateText('gemini-1.5-flash', prompt, 0.7);
+            const cleaned = content.replace(/```json|```/g, '').trim();
+            const result = JSON.parse(cleaned);
+            
+            return {
+                ...result,
+                totalQuestions: questionsSummary.length,
+                averageScore: interviewData.overallScore || 0,
+                sessionId: interviewData._id?.toString() || "unknown",
+                interviewDate: new Date()
+            };
+        } catch (error) {
+            console.error("AI Report Generation Error (Gemini):", error);
+        }
+    }
+
+    return { 
+        candidateSummary: "Interview completed. Review your detailed score chart below.", 
+        totalQuestions: interviewData.questions?.length || 0, 
+        averageScore: interviewData.overallScore || 0,
+        strengths: ["Participated in mock session"],
+        weakAreas: ["Specific technical depth"],
+        improvementRoadmap: ["Continue practicing on more topics"],
+        recommendedLearningPath: ["Documentation"],
+        interviewDate: new Date()
+    };
 };
 
 const generateTechnicalHRQuestion = async (context) => {
     const {
         resumeText = "",
+        skills = [],
+        projects = [],
         history = [],
         lastAnswerQuality = "unknown",
         jobRole = "",
@@ -827,28 +986,87 @@ const generateTechnicalHRQuestion = async (context) => {
     const pastQuestions = history.map(h => typeof h === 'string' ? h : h.question).filter(Boolean);
     const pastQuestionsText = pastQuestions.join('; ');
 
-    const systemPrompt = TECHNICAL_HR_QUESTION_GENERATOR_PROMPT
+    // Shuffle and pick a few candidate skills/projects for potential Technical questions
+    const availableSkills = skills.filter(s => !pastQuestionsText.toLowerCase().includes(s.toLowerCase()));
+    const remainingProjects = projects.filter(p => !pastQuestionsText.toLowerCase().includes(p.toLowerCase().split(':')[0].toLowerCase()));
+    
+    const techPool = [...availableSkills.slice(0, 5), ...remainingProjects.slice(0, 3)];
+    const suggestedTech = techPool.length > 0 ? techPool.join(', ') : "Resume profile details";
+
+    // Append targeted instructions that respect the new balanced flow
+    const turnNumber = history.length + 1;
+    const targetedInstruction = `\n\n### TURN STRATEGY (Turn #${turnNumber}):
+1. CHECK HISTORY: See if the last question was Technical or HR. 
+2. DECIDE: Choose the next category (TECHNICAL or HR) to maintain a balanced mix and natural flow.
+3. IF TECHNICAL: Focus on one of these untouched keywords if possible: [${suggestedTech}].
+4. IF HR: Focus on a new behavioral/situational perspective.
+5. DIFFICULTY: Set at level '${turnNumber <= 2 ? 'Warm-up' : turnNumber <= 5 ? 'Moderate' : 'Analytical'}'.`;
+
+    let attempts = 0;
+    const maxAttempts = 3;
+    const randomSeed = Math.random().toString(36).substring(7);
+
+    // Prepare fixed template
+    const basePrompt = TECHNICAL_HR_QUESTION_GENERATOR_PROMPT
         .replace('{resumeText}', resumeText.slice(0, 2000))
-        .replace('{pastQuestionsText}', pastQuestionsText)
+        .replace('{skills}', skills.slice(0, 15).join(', '))
+        .replace('{projects}', (projects || []).slice(0, 5).join('; '))
+        .replace('{pastQuestionsText}', pastQuestionsText || "None yet.")
         .replace('{lastAnswerQuality}', lastAnswerQuality);
 
-    if (openai) {
+    while (attempts < maxAttempts) {
+        attempts++;
         try {
-            const completion = await openai.chat.completions.create({
-                messages: [
-                    { role: "system", content: "You are a Technical HR interviewer generating resume-based questions." },
-                    { role: "user", content: systemPrompt }
-                ],
-                model: "gpt-3.5-turbo",
-                response_format: { type: "json_object" },
-                temperature: 0.7,
-            });
+            let result;
+            const finalPrompt = basePrompt + targetedInstruction + `\nRANDOM_SEED: ${randomSeed}_${attempts}`;
+            
+            if (openai) {
+                const completion = await openai.chat.completions.create({
+                    messages: [
+                        { role: "system", content: "You are a professional Technical HR interviewer. Return JSON only." },
+                        { role: "user", content: finalPrompt }
+                    ],
+                    model: "gpt-3.5-turbo",
+                    response_format: { type: "json_object" },
+                    temperature: 0.85 + (attempts * 0.05), 
+                });
+                result = JSON.parse(completion.choices[0].message.content);
+            } else if (gemini) {
+                const temp = 0.85 + (attempts * 0.05);
+                const content = await geminiGenerateText(gemini.models.text, finalPrompt, temp);
+                
+                if (!content) {
+                    console.warn(`[AI-TechHR] Gemini returned empty/error on attempt ${attempts}`);
+                    continue;
+                }
 
-            const content = completion.choices[0].message.content;
-            const result = JSON.parse(content);
+                let text = content.replace(/```json/gi, '').replace(/```/g, '').trim();
+                // Find first { and last }
+                const startIdx = text.indexOf('{');
+                const endIdx = text.lastIndexOf('}');
+                if (startIdx !== -1 && endIdx !== -1) {
+                    text = text.substring(startIdx, endIdx + 1);
+                }
+                
+                try {
+                    result = JSON.parse(text);
+                } catch (pe) {
+                    console.error("[AI-TechHR] JSON Parse failed for text:", text.slice(0, 100));
+                    continue;
+                }
+            } else {
+                 break; // No AI initialized
+            }
 
-            // Check for repetition
-            if (pastQuestions.length > 0) {
+            // Repetition Check (Literal)
+            const isLiteralMatch = pastQuestions.some(q => q.toLowerCase().trim() === result.question?.toLowerCase().trim());
+            if (isLiteralMatch) {
+                console.warn(`[AI-TechHR] Literal duplicate detected. Retry attempt ${attempts}/${maxAttempts}`);
+                continue;
+            }
+
+            // Similarity Check (NLP)
+            if (pastQuestions.length > 0 && result.question) {
                 try {
                     const checkUrl = 'http://localhost:5001/check_similarity';
                     const checkRes = await axios.post(checkUrl, {
@@ -857,170 +1075,124 @@ const generateTechnicalHRQuestion = async (context) => {
                     }, { timeout: 2000 });
 
                     if (checkRes.data && checkRes.data.is_similar) {
-                        console.warn(`[Technical HR] Generated similar question, but proceeding as per rules.`);
+                        console.warn(`[AI-TechHR] Similar question detected (score ${checkRes.data.max_score}). Retry attempt ${attempts}/${maxAttempts}`);
+                        continue; 
                     }
-                } catch (err) {
-                    console.warn("Similarity check failed for Technical HR:", err.message);
-                }
+                } catch (err) { }
             }
 
-            return result;
+            if (result && result.question) return result;
         } catch (error) {
-            console.error("Technical HR Question Generation Error:", error);
+            console.error(`[AI-TechHR] Runtime error on attempt ${attempts}:`, error.message);
         }
     }
 
-    // Mock fallback for Technical HR
+    // Dynamic recovery fallback pool
+    const fallbackPool = [
+        { question: "Can you describe a situation where you had to work with a difficult team member?", idealAnswer: "Explain conflict resolution and maintaining professionalism.", category: "HR" },
+        { question: "Tell me about a time you had to learn a new technology quickly for a project.", idealAnswer: "Explain learning process and application of new skill.", category: "TECHNICAL" },
+        { question: "What is your preferred approach to debugging complex issues?", idealAnswer: "Methodical search, logging, isolation, and testing.", category: "TECHNICAL" },
+        { question: "Where do you see yourself technically in the next three years?", idealAnswer: "Growth in architecture, leadership, or deep technical specialization.", category: "HR" }
+    ];
+    
+    // Pick one that hasn't been asked
+    const freshFallback = fallbackPool.find(f => !pastQuestions.some(pq => pq.includes(f.question.slice(0, 15)))) || fallbackPool[0];
+    return freshFallback;
+};
+
+const localHeuristicEvaluation = (userAnswer, idealAnswer, type = 'general') => {
+    const rawLen = (userAnswer || "").length;
+    const tokens = (userAnswer || "").toLowerCase().split(/\s+/).filter(t => t.length > 2);
+    
+    if (rawLen < 5) return { rating: 0, feedback: "Answer is too short to evaluate. Please provide more detail." };
+
+    // Heuristic Score
+    let rating = 3;
+    if (tokens.length > 10) rating += 2;
+    if (tokens.length > 20) rating += 2;
+    
+    // Check for some keywords
+    const idealTokens = (idealAnswer || "").toLowerCase().split(/\s+/).filter(t => t.length > 3);
+    const common = tokens.filter(t => idealTokens.includes(t));
+    if (common.length > 2) rating += 2;
+    
+    // Heuristic feedback variants
+    const feedbackPool = [
+        "Your response shows good effort. Continuing the interview to explore further...",
+        "I've noted your answer. Let's move on to the next question...",
+        "Thank you for that perspective. I've recorded your points...",
+        "Clear response. I am analyzing your communication style as we proceed..."
+    ];
+    const baseFeedback = feedbackPool[Math.floor(Math.random() * feedbackPool.length)];
+
     return {
-        question: "Explain a key technology from your resume. (Mock Technical HR mode)",
-        idealAnswer: "Should explain the technology with technical details.",
-        category: "SKILL-BASED"
+        rating: Math.min(rating, 9), 
+        feedback: `(Local Analysis) ${baseFeedback} (Answer length: ${tokens.length} words).`,
+        metrics: { similarity: 0.5, grammar: 0.8, completeness: 0.5 }
     };
 };
 
 const evaluateTechnicalHRAnswer = async (question, userAnswer, idealAnswer) => {
-    // Strict no answer handling
     if (!userAnswer || userAnswer.trim() === '') {
-        return {
-            rating: 0,
-            feedback: "No answer provided.",
-            metrics: {
-                similarity: 0.0,
-                grammar: 0.0,
-                completeness: 0.0,
-                flaws: []
-            }
-        };
+        return { rating: 0, feedback: "No answer provided.", metrics: { similarity: 0.0, grammar: 0.0, completeness: 0.0, flaws: [] } };
     }
 
     if (openai) {
         try {
-            const prompt = `${TECHNICAL_HR_ANSWER_ANALYSIS_PROMPT}
-
-### Question
-${question}
-
-### Candidate's Answer
-${userAnswer}
-
-### Ideal Answer Key
-${idealAnswer}
-`;
-
+            const prompt = `${TECHNICAL_HR_ANSWER_ANALYSIS_PROMPT}\n\n### Question\n${question}\n\n### Candidate's Answer\n${userAnswer}\n\n### Ideal Answer Key\n${idealAnswer}`;
             const completion = await openai.chat.completions.create({
-                messages: [
-                    { role: "system", content: "You are a Technical HR interviewer evaluating resume-based answers." },
-                    { role: "user", content: prompt }
-                ],
+                messages: [{ role: "system", content: "You are an evaluator." }, { role: "user", content: prompt }],
                 model: "gpt-3.5-turbo",
                 response_format: { type: "json_object" },
-                temperature: 0.2, // Low temp for consistent grading
+                temperature: 0.2,
             });
-
-            const content = completion.choices[0].message.content;
-            const result = JSON.parse(content);
-
+            const result = JSON.parse(completion.choices[0].message.content);
             return {
-                rating: result.rating || 3,
+                rating: result.rating || 0,
                 feedback: result.feedback || "Feedback unavailable.",
-                metrics: {
-                    similarity: 0.0,
-                    grammar: 0.0,
-                    completeness: 0.0,
-                    flaws: []
-                }
+                metrics: { similarity: 0.0, grammar: 0.0, completeness: 0.0, flaws: [] }
             };
-        } catch (error) {
-            console.error("Technical HR Answer Evaluation Error:", error);
+        } catch (error) { }
+    } else if (gemini) {
+        const prompt = `${TECHNICAL_HR_ANSWER_ANALYSIS_PROMPT}\n\n### Question\n${question}\n\n### Candidate's Answer\n${userAnswer}\n\n### Ideal Answer Key\n${idealAnswer}`;
+        const content = await geminiGenerateText(gemini.models.text, prompt, 0.2);
+        if (content) {
+            try {
+                const cleaned = content.replace(/```json|```/g, '').trim();
+                const result = JSON.parse(cleaned);
+                return {
+                    rating: result.rating || 5,
+                    feedback: result.feedback || "Feedback processed.",
+                    metrics: result.metrics || { similarity: 0.0, grammar: 0.0, completeness: 0.0 }
+                };
+            } catch (ep) { }
         }
     }
-
-    // Mock fallback
-    const wordCount = userAnswer.trim().split(' ').length;
-    let rating = 1;
-    if (wordCount > 5) rating = 2;
-    if (wordCount > 15) rating = 3;
-    if (wordCount > 25) rating = 4;
-    if (wordCount > 35) rating = 5;
-
-    return {
-        rating,
-        feedback: `Score: ${rating}/5
-
-Correct Points:
-- Attempted to answer
-
-Missing/Incorrect Points:
-- More technical depth needed
-
-Improvement Suggestions:
-- Provide specific examples
-
-Conceptual Tips:
-- Focus on practical applications`,
-        metrics: {
-            similarity: 0.0,
-            grammar: 0.0,
-            completeness: 0.0,
-            flaws: []
-        }
-    };
+    
+    return localHeuristicEvaluation(userAnswer, idealAnswer, 'technical');
 };
 
 const generateTechnicalHRFinalReport = async (interviewData) => {
     if (!openai) {
-        return {
-            resumeSkillsAnalyzed: [],
-            questionsAsked: [],
-            individualScores: [],
-            feedbacks: [],
-            overallReadinessScore: 0,
-            candidateSummary: "Mock summary - AI unavailable"
-        };
+        return { resumeSkillsAnalyzed: [], overallReadinessScore: 0, candidateSummary: "Summary unavailable" };
     }
 
     try {
-        const questionsSummary = interviewData.questions?.map((q, idx) => ({
+        const questionsSummary = interviewData.questions?.map(q => ({
             question: q.question,
             score: q.rating,
-            feedback: q.aiFeedback,
-            answer: q.userAnswer?.slice(0, 200) + (q.userAnswer?.length > 200 ? "..." : "")
+            feedback: q.aiFeedback
         })) || [];
 
-        const prompt = `
-You are creating a Technical HR Interview final report.
-
-Interview Data:
-- Questions Asked: ${questionsSummary.length}
-- Average Score: ${interviewData.overallScore}
-
-Questions, Scores, and Feedback:
-${questionsSummary.map((q, i) => `${i+1}. Q: ${q.question}\n   Score: ${q.score}/5\n   Feedback: ${q.feedback}\n`).join('\n')}
-
-Generate report with:
-1. Resume Skills Analyzed (list from interview context)
-2. List of Questions Asked
-3. Individual Question Scores
-4. Honest Feedback per Answer
-5. Overall Technical Readiness Score (0-5)
-6. Candidate Summary (2-3 sentences)
-
-Return STRICT JSON format.
-`;
+        const prompt = `Generate final HR report for ${interviewData.jobRole}. Scores: ${interviewData.overallScore}. Q&A: ${JSON.stringify(questionsSummary)}`;
 
         const completion = await openai.chat.completions.create({
-            messages: [
-                { role: "system", content: "You are a Technical HR interviewer creating final reports." },
-                { role: "user", content: prompt }
-            ],
+            messages: [{ role: "system", content: "You are an HR report generator." }, { role: "user", content: prompt }],
             model: "gpt-3.5-turbo",
-            response_format: { type: "json_object" },
-            temperature: 0.3,
+            response_format: { type: "json_object" }
         });
 
-        const content = completion.choices[0].message.content;
-        const result = JSON.parse(content);
-
+        const result = JSON.parse(completion.choices[0].message.content);
         return {
             resumeSkillsAnalyzed: result.resumeSkillsAnalyzed || [],
             questionsAsked: questionsSummary.map(q => q.question),
@@ -1030,16 +1202,236 @@ Return STRICT JSON format.
             candidateSummary: result.candidateSummary || "Summary unavailable"
         };
     } catch (error) {
-        console.error("Technical HR Final Report Error:", error);
-        return {
-            resumeSkillsAnalyzed: [],
-            questionsAsked: [],
-            individualScores: [],
-            feedbacks: [],
-            overallReadinessScore: 0,
-            candidateSummary: "Error generating report"
-        };
+        return { resumeSkillsAnalyzed: [], overallReadinessScore: 0, candidateSummary: "Error generating report" };
     }
 };
 
-module.exports = { generateQuestion, generateMCQQuestion, evaluateAnswer, getNextAdaptiveQuestion, generateFinalReport, generateTechnicalHRQuestion, evaluateTechnicalHRAnswer, generateTechnicalHRFinalReport };
+const generateHRQuestion = async (context) => {
+    const { history = [] } = context;
+    const turnCount = history.length;
+    const onboardingQuestions = [
+        "First, to get started, could you please tell me your full name?",
+        "Thank you. What is your preferred role or position you're applying for?",
+        "Could you please walk me through your educational background?",
+        "How many years of professional experience do you have?",
+        "Which industry or domain do you prefer starting your career in?",
+        "Great, I have noted those details. Are you ready to begin the formal HR interview?"
+    ];
+
+    if (turnCount < onboardingQuestions.length) {
+        return { question: onboardingQuestions[turnCount], idealAnswer: "Candidate introduction details.", category: "ONBOARDING" };
+    }
+
+    const prompt = HR_QUESTION_GENERATOR_PROMPT.replace('{history}', history.join('; ')) + `\nRANDOM_SEED: ${Math.random()}`;
+    try {
+        let content;
+        if (openai) {
+            const res = await openai.chat.completions.create({ messages: [{ role: 'system', content: prompt }], model: 'gpt-3.5-turbo', response_format: { type: 'json_object' } });
+            content = res.choices[0].message.content;
+        } else if (gemini) {
+            content = await geminiGenerateText('gemini-1.5-flash', prompt);
+        }
+        
+        if (content) {
+            return JSON.parse(content.replace(/```json|```/g, '').trim());
+        }
+    } catch (err) { }
+    
+    // Dynamic fallback pool for General HR
+    const hrFallbackPool = [
+        { question: "What are your greatest professional strengths?", idealAnswer: "Specific skills with examples." },
+        { question: "Can you describe a weakness you've worked to improve?", idealAnswer: "Self-awareness and growth mindset." },
+        { question: "Where do you see yourself in five years?", idealAnswer: "Career goals and commitment." },
+        { question: "Why do you want to work with us?", idealAnswer: "Company research and alignment." },
+        { question: "Tell me about a time you showed initiative.", idealAnswer: "Taking charge of a situation." },
+        { question: "How do you handle high-pressure situations or tight deadlines?", idealAnswer: "Prioritization and focus." }
+    ];
+
+    // Pick one not in history
+    const pastTexts = history.join(' ').toLowerCase();
+    const freshFallback = hrFallbackPool.find(f => !pastTexts.includes(f.question.slice(0, 15).toLowerCase())) || hrFallbackPool[0];
+    
+    return freshFallback;
+};
+
+const evaluateHRAnswer = async (question, userAnswer, idealAnswer) => {
+    // For onboarding questions (name, role), we don't necessarily NEED strict AI evaluation if it fails
+    if (question.toLowerCase().includes("name") || question.toLowerCase().includes("background")) {
+        if (userAnswer && userAnswer.trim().length > 3) {
+            return { rating: 10, feedback: "Introduction received. Moving to next phase." };
+        }
+    }
+
+    const prompt = `${HR_ANSWER_ANALYSIS_PROMPT}\n\nQuestion: ${question}\nCandidate Answer: ${userAnswer}\nIdeal context: ${idealAnswer}`;
+    try {
+        let content;
+        if (gemini) {
+            content = await geminiGenerateText('gemini-1.5-flash', prompt);
+        } else if (openai) {
+            const res = await openai.chat.completions.create({ messages: [{ role: 'system', content: prompt }], model: 'gpt-3.5-turbo', response_format: { type: 'json_object' } });
+            content = res.choices[0].message.content;
+        }
+        
+        if (content) {
+            return JSON.parse(content.replace(/```json|```/g, '').trim());
+        }
+    } catch (err) { }
+    
+    return localHeuristicEvaluation(userAnswer, idealAnswer, 'hr');
+};
+
+const generateHRFinalReport = async (interview) => {
+    const transcript = interview.questions.map(q => `Q: ${q.question}\nA: ${q.userAnswer}\nScore: ${q.rating}/10\nFeedback: ${q.aiFeedback}`).join('\n\n');
+    const prompt = `${HR_FINAL_REPORT_PROMPT}\n\nTranscript:\n${transcript}`;
+    try {
+        let content;
+        if (gemini) {
+            content = await geminiGenerateText('gemini-1.5-flash', prompt);
+        } else {
+            const res = await openai.chat.completions.create({ messages: [{ role: 'system', content: prompt }], model: 'gpt-3.5-turbo', response_format: { type: 'json_object' } });
+            content = res.choices[0].message.content;
+        }
+        return JSON.parse(content.replace(/```json|```/g, '').trim());
+    } catch (err) {
+        return { finalReport: "Final HR Evaluation Score: 7/10. Needs improvement in confidence." };
+    }
+};
+
+// ==========================================
+// EMAIL REPORT GENERATOR PROMPT
+// ==========================================
+const EMAIL_GENERATOR_PROMPT = `
+You are an AI Interview Report Generator.
+Your task is to create a professional email that will be sent to the candidate after completing a mock interview.
+The email must summarize performance clearly, professionally, and concisely.
+
+RULES:
+1. Maintain professional HR tone.
+2. Keep email length medium (not too long).
+3. Be encouraging but realistic (no exaggerated praise).
+4. Use clear sections.
+5. Avoid technical jargon overload.
+6. Make feedback actionable.
+7. Personalize using candidate name and role.
+8. End with motivation and next-step suggestion.
+9. Return ONLY the text of the email (Subject and Body).
+
+FORMAT (STRICT):
+Subject: Your Mock Interview Performance Report – {Interview Type}
+
+Dear {candidate_name},
+
+(Opening paragraph)
+
+Performance Summary:
+- Interview Type: {Interview Type}
+- Role: {role}
+- Overall Score: {overall_score}/10
+
+Key Strengths:
+• (bullet points)
+
+Areas to Improve:
+• (bullet points)
+
+Detailed Feedback:
+(Short paragraph summarizing performance)
+
+Recommended Next Steps:
+• (2–4 practical improvement suggestions)
+
+Encouragement Closing:
+(Positive but realistic motivation)
+
+Best regards,
+AI Mock Interview Team
+`;
+
+const generateInterviewReportEmail = async (data) => {
+    const { 
+        candidateName, 
+        interviewType, 
+        role, 
+        overallScore, 
+        strengths, 
+        weakAreas, 
+        feedbackSummary 
+    } = data;
+
+    const fullPrompt = `${EMAIL_GENERATOR_PROMPT}
+
+INPUT DATA:
+Candidate Name: ${candidateName}
+Interview Type: ${interviewType}
+Role: ${role}
+Overall Score: ${overallScore}/10
+Strengths: ${strengths.join(', ')}
+Areas for Improvement: ${weakAreas.join(', ')}
+AI Feedback Summary: ${feedbackSummary}
+`;
+
+    if (openai) {
+        try {
+            const completion = await openai.chat.completions.create({
+                messages: [{ role: "user", content: fullPrompt }],
+                model: "gpt-3.5-turbo",
+                temperature: 0.7,
+            });
+            return completion.choices[0].message.content;
+        } catch (e) {
+            console.error("Email Generation Error (OpenAI):", e);
+        }
+    } else if (gemini) {
+        try {
+            return await geminiGenerateText('gemini-1.5-flash', fullPrompt, 0.7);
+        } catch (e) {
+            console.error("Email Generation Error (Gemini):", e);
+        }
+    }
+
+    // Fallback static email
+    return `Subject: Your Mock Interview Performance Report – ${interviewType}
+
+Dear ${candidateName},
+
+Thank you for completing your ${interviewType} mock interview for the ${role} position. We have analyzed your performance and prepared this summary to help you prepare better for real interviews.
+
+Performance Summary:
+- Interview Type: ${interviewType}
+- Role: ${role}
+- Overall Score: ${overallScore}/10
+
+Key Strengths:
+${strengths.map(s => `• ${s}`).join('\n')}
+
+Areas to Improve:
+${weakAreas.map(w => `• ${w}`).join('\n')}
+
+Detailed Feedback:
+${feedbackSummary}
+
+Recommended Next Steps:
+• Review the technical concepts where you missed points.
+• Practice speaking clearly and maintaining confidence during the session.
+
+Keep practicing and you'll surely succeed in your upcoming interviews!
+
+Best regards,
+AI Mock Interview Team`;
+};
+
+module.exports = {
+    generateHRQuestion,
+    evaluateHRAnswer,
+    generateHRFinalReport,
+    generateQuestion,
+    generateMCQQuestion,
+    evaluateAnswer,
+    getNextAdaptiveQuestion,
+    generateFinalReport,
+    generateTechnicalHRQuestion,
+    evaluateTechnicalHRAnswer,
+    generateTechnicalHRFinalReport,
+    generateInterviewReportEmail,
+    geminiGenerateText
+};

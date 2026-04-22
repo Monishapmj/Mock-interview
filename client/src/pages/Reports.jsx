@@ -19,11 +19,13 @@ import jsPDF from 'jspdf';
 import { getHistory, deleteInterview, sendReportEmail, reviewIncompleteInterview } from '../services/api';
 import Button from '../components/ui/Button';
 import GlassCard from '../components/ui/GlassCard';
+import Modal from '../components/ui/Modal';
 
 const Reports = () => {
     const [interviews, setInterviews] = useState([]);
     const [expandedId, setExpandedId] = useState(null);
     const [loading, setLoading] = useState(true);
+    const [modal, setModal] = useState({ isOpen: false, title: '', message: '', type: 'alert', onConfirm: null });
     const reportRef = useRef(null); // Ref for PDF generation content
 
     useEffect(() => {
@@ -47,13 +49,27 @@ const Reports = () => {
 
     const handleDelete = async (e, id) => {
         e.stopPropagation(); // Prevent toggling accordion
-        try {
-            await deleteInterview(id);
-            setInterviews(prev => prev.filter(i => i._id !== id));
-        } catch (error) {
-            console.error("Failed to delete interview:", error);
-            alert("Failed to delete interview. Please try again.");
-        }
+        setModal({
+            isOpen: true,
+            title: 'Delete Interview',
+            message: 'Are you sure you want to delete this interview history? This action cannot be undone.',
+            type: 'confirm',
+            onConfirm: async () => {
+                try {
+                    await deleteInterview(id);
+                    setInterviews(prev => prev.filter(i => i._id !== id));
+                    setModal(prev => ({ ...prev, isOpen: false }));
+                } catch (error) {
+                    console.error("Failed to delete interview:", error);
+                    setModal({
+                        isOpen: true,
+                        title: 'Error',
+                        message: 'Failed to delete interview. Please try again.',
+                        type: 'error'
+                    });
+                }
+            }
+        });
     };
 
     const generatePDF = async (interview) => {
@@ -69,7 +85,12 @@ const Reports = () => {
                 // If still not found, abort
                 if (!element) {
                     console.error('Report element not available for PDF generation');
-                    alert('Failed to generate PDF: Report content not found. Please try again.');
+                    setModal({
+                        isOpen: true,
+                        title: 'PDF Error',
+                        message: 'Report content not found. Please try again.',
+                        type: 'error'
+                    });
                     return;
                 }
             }
@@ -134,7 +155,12 @@ const Reports = () => {
 
         } catch (error) {
             console.error('PDF generation failed:', error);
-            alert('Failed to generate PDF. Please try again. Error: ' + error.message);
+            setModal({
+                isOpen: true,
+                title: 'Export Error',
+                message: 'Failed to generate PDF. Please try again.',
+                type: 'error'
+            });
         }
     };
 
@@ -203,16 +229,32 @@ const Reports = () => {
                                                 size="sm"
                                                 onClick={async (e) => {
                                                     e.stopPropagation();
-                                                    if (window.confirm("This interview is not completed. Do you want to review and score it based on the questions you already answered?")) {
-                                                        try {
-                                                            await reviewIncompleteInterview(interview._id);
-                                                            fetchHistory();
-                                                            alert("Interview reviewed and scored successfully!");
-                                                        } catch (err) {
-                                                            console.error("Failed to review interview:", err);
-                                                            alert("Failed to review interview. Please try again.");
+                                                    setModal({
+                                                        isOpen: true,
+                                                        title: 'Review Interview',
+                                                        message: 'This interview is not completed. Do you want to review and score it based on the questions already answered?',
+                                                        type: 'confirm',
+                                                        onConfirm: async () => {
+                                                            try {
+                                                                await reviewIncompleteInterview(interview._id);
+                                                                fetchHistory();
+                                                                setModal({
+                                                                    isOpen: true,
+                                                                    title: 'Success',
+                                                                    message: 'Interview reviewed and scored successfully!',
+                                                                    type: 'success'
+                                                                });
+                                                            } catch (err) {
+                                                                console.error("Failed to review interview:", err);
+                                                                setModal({
+                                                                    isOpen: true,
+                                                                    title: 'Error',
+                                                                    message: 'Failed to review interview. Please try again.',
+                                                                    type: 'error'
+                                                                });
+                                                            }
                                                         }
-                                                    }
+                                                    });
                                                 }}
                                                 className="px-3 py-1 text-xs h-auto"
                                             >
@@ -229,10 +271,20 @@ const Reports = () => {
                                                     e.stopPropagation();
                                                     try {
                                                         await sendReportEmail(interview._id);
-                                                        alert('Report sent successfully!');
+                                                        setModal({
+                                                            isOpen: true,
+                                                            title: 'Email Sent',
+                                                            message: 'Report sent successfully to your registered email!',
+                                                            type: 'success'
+                                                        });
                                                     } catch (error) {
                                                         console.error('Failed to send report:', error);
-                                                        alert('Failed to send report. Please try again.');
+                                                        setModal({
+                                                            isOpen: true,
+                                                            title: 'Error',
+                                                            message: 'Failed to send report via email. Please check your connection.',
+                                                            type: 'error'
+                                                        });
                                                     }
                                                 }}
                                                 className="p-2 hover:bg-blue-500/10 rounded-lg text-text-secondary hover:text-primary-blue transition-colors"
@@ -571,6 +623,11 @@ const Reports = () => {
                     )}
                 </div>
             </div>
+
+            <Modal 
+                {...modal} 
+                onClose={() => setModal(prev => ({ ...prev, isOpen: false }))} 
+            />
         </div >
     );
 };

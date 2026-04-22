@@ -3,6 +3,7 @@ import { AuthProvider } from './context/AuthContext';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import Dashboard from './pages/Dashboard';
+import OAuthSuccess from './pages/OAuthSuccess';
 import DashboardLayout from './layouts/DashboardLayout';
 import Interview from './pages/Interview';
 import TechnicalHRInterview from './pages/TechnicalHRInterview';
@@ -11,7 +12,6 @@ import LandingPage from './pages/LandingPage';
 
 import Reports from './pages/Reports';
 import Profile from './pages/Profile';
-import SkillGap from './pages/SkillGap';
 import Settings from './pages/Settings';
 import StartInterview from './pages/StartInterview';
 import { useContext } from 'react';
@@ -35,6 +35,7 @@ function App() {
               <Route path="/" element={<LandingPage />} />
               <Route path="/login" element={<Login />} />
               <Route path="/register" element={<Register />} />
+              <Route path="/oauth-success" element={<OAuthSuccess />} />
               <Route path="/dashboard" element={
                 <PrivateRoute>
                   <DashboardLayout>
@@ -70,13 +71,6 @@ function App() {
                 <PrivateRoute>
                   <DashboardLayout>
                     <Profile />
-                  </DashboardLayout>
-                </PrivateRoute>
-              } />
-              <Route path="/skill-gap" element={
-                <PrivateRoute>
-                  <DashboardLayout>
-                    <SkillGap />
                   </DashboardLayout>
                 </PrivateRoute>
               } />

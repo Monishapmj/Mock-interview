@@ -125,8 +125,8 @@ def check_similarity():
             if sim > max_sim:
                 max_sim = sim
         
-        # Threshold: > 0.7 means it's likely a repeat
-        is_similar = max_sim > 0.7
+        # Threshold: > 0.85 means it's likely a repeat for short questions
+        is_similar = max_sim > 0.85
         
         return jsonify({
             "is_similar": is_similar,
